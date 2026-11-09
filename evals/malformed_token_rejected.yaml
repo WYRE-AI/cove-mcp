@@ -1,0 +1,16 @@
+name: a malformed API token returns is_error in stdio without calling out
+server:
+  command: node
+  args: [dist/index.js]
+  env:
+    COVE_PARTNER: Eval Partner
+    COVE_USERNAME: eval-user
+    COVE_API_TOKEN: eval token with spaces 0000
+assert:
+  tool: cove_partners_list
+  args:
+    parent_partner_id: 1
+  expect:
+    is_error: true
+    contains: ["invalid characters"]
+timeout: 30s
