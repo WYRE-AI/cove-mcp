@@ -54,6 +54,22 @@ describe('truncation keeps the list shape', () => {
     expect(parsed.truncation_hint).toMatch(/first_item_cut/);
   });
 
+  describe('a secret quote that closes in a later item stays hidden when the page is shrunk', () => {
+    // Whole-text redaction hides "Summer2024x": the quoted value runs from the
+    // "'" after password= to the apostrophe in "don't". Redacting each item on
+    // its own would see an unclosed quote and leave the value in place.
+    it.each([
+      ['a sliced result', { result: [{ Id: 1, note: "password='Summer2024x" }, { Id: 2, note: "don't" }, { Id: 3, note: 'x'.repeat(5000) }] }, 600],
+      ['first_item_cut', { result: [{ Id: 1, note: "password='Summer2024x", big: 'x'.repeat(5000) }, { Id: 2, note: "don't", big: 'x'.repeat(5000) }] }, CAP],
+      // Main leaked this one too: its one-item slice no longer holds the closing quote.
+      ['a one-item slice', { result: [{ Id: 1, note: "password='Summer2024x" }, { Id: 2, note: `don't ${'x'.repeat(5000)}` }] }, CAP],
+    ])('%s', (_name, body, cap) => {
+      const out = renderSafe(body, cap);
+      expect(out.length).toBeLessThanOrEqual(cap);
+      expect(out).not.toContain('Summer2024x');
+    });
+  });
+
   it('string-truncates output with no result array', () => {
     const out = renderSafe({ result: { Id: 1, blob: 'x'.repeat(CAP * 2) } }, CAP);
     expect(out).toMatch(/\[truncated: \d+ more characters omitted/);

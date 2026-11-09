@@ -190,17 +190,17 @@ function largestFitting(hi: number, fits: (n: number) => boolean): number {
  * page is never silently empty. Returns undefined when even an empty
  * `result` does not fit.
  *
- * The other fields and each item are serialized and redacted once, up front;
- * the binary search only joins already-redacted slices. Redacting the pieces
- * separately matches redacting the whole text: they are joined by JSON
- * punctuation outside any string, which the token patterns cannot cross, and
- * a quoted secret field that closes inside its own string matches the same
- * either way. `result` is written last.
+ * `page` is the parse of the whole response text after redaction, so every
+ * field and item here is already redacted in the context of the full text.
+ * Nothing is redacted again piece by piece: a quoted secret that opens in one
+ * item and closes in a later one (`password='...` then `don't`) is only
+ * caught on the whole text. The other fields and each item are serialized
+ * once; the binary search only joins those slices. `result` is written last.
  */
-function shrinkPage(page: Page, maxChars: number, redact: (s: string) => string): string | undefined {
+function shrinkPage(page: Page, maxChars: number): string | undefined {
   const total = page.result.length;
-  const fields = redact(JSON.stringify({ ...page, result: undefined })).slice(1, -1);
-  const items = page.result.map((v) => redact(JSON.stringify(v) ?? 'null'));
+  const fields = JSON.stringify({ ...page, result: undefined }).slice(1, -1);
+  const items = page.result.map((v) => JSON.stringify(v));
   const render = (meta: Record<string, unknown>, n: number) =>
     `{${fields ? `${fields},` : ''}${JSON.stringify({ truncated: true, returned_items: n, total_items_in_page: total, ...meta }).slice(1, -1)},"result":[${items.slice(0, n).join(',')}]}`;
   const build = (n: number) =>
@@ -231,16 +231,26 @@ function shrinkPage(page: Page, maxChars: number, redact: (s: string) => string)
   return cut(largestFitting(Math.min(items[0].length, maxChars), (c) => cut(c).length <= maxChars));
 }
 
+function parseOrUndefined(text: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * Serializes, redacts, then fits the cap. The single exit path for tool
- * output. Length is measured on the redacted text. An oversized list is
- * shrunk structurally (other fields kept); anything else is cut as text.
+ * output. Length is measured on the redacted text. The whole text is redacted
+ * once, before anything is cut, so the output never shows what that pass hid.
+ * An oversized list is shrunk structurally (other fields kept) from the parse
+ * of that redacted text; if redaction left it unparseable, or it is not a
+ * list, it is cut as text.
  */
 export function renderSafe(value: unknown, maxChars: number, knownSecrets: readonly (string | undefined)[] = []): string {
-  const redact = (text: string) => redactText(text, knownSecrets);
-  if (typeof value === 'string') return truncate(redact(value), maxChars);
-  const redacted = redactValue(value);
-  const text = redact(JSON.stringify(redacted) ?? 'null');
+  if (typeof value === 'string') return truncate(redactText(value, knownSecrets), maxChars);
+  const text = redactText(JSON.stringify(redactValue(value)) ?? 'null', knownSecrets);
   if (text.length <= maxChars) return text;
-  return (isPage(redacted) && shrinkPage(redacted, maxChars, redact)) || truncate(text, maxChars);
+  const page = parseOrUndefined(text);
+  return (isPage(page) && shrinkPage(page, maxChars)) || truncate(text, maxChars);
 }
