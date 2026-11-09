@@ -78,14 +78,14 @@ function findEyJ(text: string, from: number, to: number): number {
  * Redacts JWT-shaped tokens: three consecutive dot-separated segments of
  * [A-Za-z0-9_-], each at least 8 characters, the first counted from an "eyJ".
  * No word boundary is needed, so a token glued to other text still matches;
- * the text before its "eyJ" is kept. Back-to-back tokens are covered too: when
- * the next token's "eyJ" is glued onto a signature, the walk resumes at that
- * signature segment, and a match starting inside text already redacted just
- * extends the redaction.
+ * the text before its "eyJ" is kept. Back-to-back tokens are covered too: every
+ * segment is tried as a header, so a token whose "eyJ" is glued onto (or sits
+ * inside) a segment already matched is found, and a match starting inside
+ * text already redacted just extends the redaction.
  *
  * One forward pass, O(n): each maximal run of [A-Za-z0-9_.-] is scanned once
  * to record its segment bounds, then walked by segment index, each segment
- * searched for "eyJ" at most once and only within itself; untouched text is
+ * searched for "eyJ" exactly once and only within itself; untouched text is
  * copied in slices. The regex this replaces
  * (\beyJ[...]{8,}\.[...]{8,}\.[...]{8,}\b) retried from every "eyJ" of a
  * long run such as "-eyJ-eyJ...", which is quadratic.
@@ -111,14 +111,14 @@ function redactJwts(text: string): string {
     }
     starts.push(start);
     ends.push(i);
-    for (let k = 0; k + 2 < starts.length; ) {
+    // Every segment is tried as a header, including those inside a match:
+    // skipping ahead after a match would miss a token whose header sits in
+    // the payload or signature just matched and that reaches further.
+    for (let k = 0; k + 2 < starts.length; k++) {
       const at = findEyJ(text, starts[k], ends[k]);
       if (at >= 0 && ends[k] - at >= 11 && ends[k + 1] - starts[k + 1] >= 8 && ends[k + 2] - starts[k + 2] >= 8) {
         if (at >= copied) out.push(text.slice(copied, at), REDACTED);
         copied = ends[k + 2];
-        k += 2; // the signature segment may carry the next token's header
-      } else {
-        k++;
       }
     }
   }
@@ -143,14 +143,20 @@ const SECRET_TEXT_FIELD = new RegExp(
   'gi',
 );
 
-/** Pattern-based redaction plus exact removal of any secrets known for this request. */
+/**
+ * Pattern-based redaction plus exact removal of any secrets known for this
+ * request. Secret fields go first: that pass keeps the key and replaces only
+ * the quoted value, so the token passes still see every token, while a token
+ * match that runs on over a following key (`<jwt>.AccessToken = '...'`) can
+ * no longer hide that key's value.
+ */
 export function redactText(text: string, knownSecrets: readonly (string | undefined)[] = []): string {
   let out = text;
   for (const secret of knownSecrets) {
     if (secret && secret.length >= 4) out = out.split(secret).join(REDACTED);
   }
-  out = redactJwts(out.replace(BEARER, REDACTED));
-  return out.replace(SECRET_TEXT_FIELD, `$1$2${REDACTED}$2`);
+  out = out.replace(SECRET_TEXT_FIELD, `$1$2${REDACTED}$2`);
+  return redactJwts(out.replace(BEARER, REDACTED));
 }
 
 export function truncate(text: string, maxChars: number): string {
