@@ -13,6 +13,10 @@
  * redacted the same way. Any non-empty value under a matching key is
  * replaced, whatever its type. Secrets known for the request (the API token,
  * the visa) are also removed by exact match.
+ *
+ * Every text pass is linear in the input length: redaction runs on vendor-
+ * and caller-controlled text (notes columns, error bodies up to the upstream
+ * cap), where a backtracking pattern would be a denial of service.
  */
 
 export const REDACTED = '[REDACTED]';
@@ -55,10 +59,74 @@ export function redactValue(value: unknown, depth = 0): unknown {
   return value;
 }
 
-const TEXT_PATTERNS: RegExp[] = [
-  /\bBearer\s+[A-Za-z0-9._~+/-]+=*/gi,
-  /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g,
-];
+const DOT = 0x2e;
+
+/** Base64url characters plus ".": [A-Za-z0-9_.-]. */
+function isTokenChar(c: number): boolean {
+  return (c >= 0x61 && c <= 0x7a) || (c >= 0x41 && c <= 0x5a) || (c >= 0x30 && c <= 0x39) || c === 0x5f || c === 0x2d || c === DOT;
+}
+
+/** Index of the first "eyJ" inside text[from, to), or -1. Never looks past `to`. */
+function findEyJ(text: string, from: number, to: number): number {
+  for (let i = from; i + 3 <= to; i++) {
+    if (text.charCodeAt(i) === 0x65 && text.charCodeAt(i + 1) === 0x79 && text.charCodeAt(i + 2) === 0x4a) return i;
+  }
+  return -1;
+}
+
+/**
+ * Redacts JWT-shaped tokens: three consecutive dot-separated segments of
+ * [A-Za-z0-9_-], each at least 8 characters, the first counted from an "eyJ".
+ * No word boundary is needed, so a token glued to other text still matches;
+ * the text before its "eyJ" is kept. Back-to-back tokens are covered too: when
+ * the next token's "eyJ" is glued onto a signature, the walk resumes at that
+ * signature segment, and a match starting inside text already redacted just
+ * extends the redaction.
+ *
+ * One forward pass, O(n): each maximal run of [A-Za-z0-9_.-] is scanned once
+ * to record its segment bounds, then walked by segment index, each segment
+ * searched for "eyJ" at most once and only within itself; untouched text is
+ * copied in slices. The regex this replaces
+ * (\beyJ[...]{8,}\.[...]{8,}\.[...]{8,}\b) retried from every "eyJ" of a
+ * long run such as "-eyJ-eyJ...", which is quadratic.
+ */
+function redactJwts(text: string): string {
+  const out: string[] = [];
+  let copied = 0; // text[0, copied) is already in `out`
+  let i = 0;
+  while (i < text.length) {
+    if (!isTokenChar(text.charCodeAt(i))) {
+      i++;
+      continue;
+    }
+    const starts: number[] = [];
+    const ends: number[] = [];
+    let start = i;
+    for (; i < text.length && isTokenChar(text.charCodeAt(i)); i++) {
+      if (text.charCodeAt(i) === DOT) {
+        starts.push(start);
+        ends.push(i);
+        start = i + 1;
+      }
+    }
+    starts.push(start);
+    ends.push(i);
+    for (let k = 0; k + 2 < starts.length; ) {
+      const at = findEyJ(text, starts[k], ends[k]);
+      if (at >= 0 && ends[k] - at >= 11 && ends[k + 1] - starts[k + 1] >= 8 && ends[k + 2] - starts[k + 2] >= 8) {
+        if (at >= copied) out.push(text.slice(copied, at), REDACTED);
+        copied = ends[k + 2];
+        k += 2; // the signature segment may carry the next token's header
+      } else {
+        k++;
+      }
+    }
+  }
+  out.push(text.slice(copied));
+  return out.join('');
+}
+
+const BEARER = /\bBearer\s+[A-Za-z0-9._~+/-]+=*/gi;
 
 /** A quote as it appears in echoed text: `"`, `\"` (escaped JSON), `'`, or `&quot;` (HTML). */
 const QUOTE = String.raw`(?:\\?"|'|&quot;)`;
@@ -68,7 +136,7 @@ const QUOTE = String.raw`(?:\\?"|'|&quot;)`;
  * `"visa":"..."`, `{\"Password\":\"...\"}`, `'visa': '...'`, `&quot;I03&quot;:&quot;...&quot;`.
  * Group 1 is the key and separator, group 2 the value's opening quote. The
  * key affixes are bounded so a long run of word characters cannot make the
- * match quadratic.
+ * match quadratic, and a match only starts where a key can start.
  */
 const SECRET_TEXT_FIELD = new RegExp(
   String.raw`((?<![\w-])${QUOTE}?(?:[\w-]{0,32}(?:${SENSITIVE_KEY_PART.source})[\w-]{0,32}|I0*3|QW)${QUOTE}?\s*[:=]\s*)(\\?"|'|&quot;)(?:(?!\2).)*?\2`,
@@ -81,7 +149,7 @@ export function redactText(text: string, knownSecrets: readonly (string | undefi
   for (const secret of knownSecrets) {
     if (secret && secret.length >= 4) out = out.split(secret).join(REDACTED);
   }
-  for (const pattern of TEXT_PATTERNS) out = out.replace(pattern, REDACTED);
+  out = redactJwts(out.replace(BEARER, REDACTED));
   return out.replace(SECRET_TEXT_FIELD, `$1$2${REDACTED}$2`);
 }
 
@@ -98,34 +166,63 @@ function isPage(value: unknown): value is Page {
   return !!value && typeof value === 'object' && !Array.isArray(value) && Array.isArray((value as Page).result);
 }
 
-/**
- * Fits a list under the cap by dropping `result` items from the end while
- * keeping every other top-level field (e.g. totalStatistics). Returns
- * undefined when even an empty `result` does not fit.
- */
-function shrinkPage(page: Page, maxChars: number, render: (v: unknown) => string): string | undefined {
-  const total = page.result.length;
-  const build = (n: number) =>
-    render({
-      ...page,
-      result: page.result.slice(0, n),
-      truncated: true,
-      returned_items: n,
-      total_items_in_page: total,
-      truncation_hint:
-        `Only the first ${n} of ${total} items fit in the response. ` +
-        'Where the tool supports start_record_number/records_count, page with a smaller records_count; otherwise narrow the query (a child partner, a filter).',
-    });
-  if (build(0).length > maxChars) return undefined;
-  // Output length only grows with n, so binary-search the largest n that fits.
+/** Largest n in [0, hi] for which fits(n) holds, by binary search; fits(0) is assumed. */
+function largestFitting(hi: number, fits: (n: number) => boolean): number {
   let lo = 0;
-  let hi = total - 1;
   while (lo < hi) {
     const mid = Math.ceil((lo + hi) / 2);
-    if (build(mid).length <= maxChars) lo = mid;
+    if (fits(mid)) lo = mid;
     else hi = mid - 1;
   }
-  return build(lo);
+  return lo;
+}
+
+/**
+ * Fits a list under the cap by dropping `result` items from the end while
+ * keeping every other top-level field (e.g. totalStatistics). If not even the
+ * first item fits, it is returned cut as text under `first_item_cut`, so the
+ * page is never silently empty. Returns undefined when even an empty
+ * `result` does not fit.
+ *
+ * The other fields and each item are serialized and redacted once, up front;
+ * the binary search only joins already-redacted slices. Redacting the pieces
+ * separately matches redacting the whole text: they are joined by JSON
+ * punctuation outside any string, which the token patterns cannot cross, and
+ * a quoted secret field that closes inside its own string matches the same
+ * either way. `result` is written last.
+ */
+function shrinkPage(page: Page, maxChars: number, redact: (s: string) => string): string | undefined {
+  const total = page.result.length;
+  const fields = redact(JSON.stringify({ ...page, result: undefined })).slice(1, -1);
+  const items = page.result.map((v) => redact(JSON.stringify(v) ?? 'null'));
+  const render = (meta: Record<string, unknown>, n: number) =>
+    `{${fields ? `${fields},` : ''}${JSON.stringify({ truncated: true, returned_items: n, total_items_in_page: total, ...meta }).slice(1, -1)},"result":[${items.slice(0, n).join(',')}]}`;
+  const build = (n: number) =>
+    render(
+      {
+        truncation_hint:
+          `Only the first ${n} of ${total} items fit in the response. ` +
+          'Where the tool supports start_record_number/records_count, page with a smaller records_count; otherwise narrow the query (a child partner, a filter).',
+      },
+      n,
+    );
+  if (build(0).length > maxChars) return undefined;
+  // Output length only grows with n.
+  const n = largestFitting(total - 1, (m) => build(m).length <= maxChars);
+  if (n > 0 || total === 0) return build(n);
+
+  const cut = (chars: number) =>
+    render(
+      {
+        truncation_hint:
+          `The first of ${total} items alone exceeds the ${maxChars}-character limit, so first_item_cut holds the start of its redacted JSON, cut short (not parseable). ` +
+          'Narrow the query (fewer columns, a filter, a child partner) to get whole items.',
+        first_item_cut: items[0].slice(0, chars),
+      },
+      0,
+    );
+  if (cut(0).length > maxChars) return undefined;
+  return cut(largestFitting(Math.min(items[0].length, maxChars), (c) => cut(c).length <= maxChars));
 }
 
 /**
@@ -134,10 +231,10 @@ function shrinkPage(page: Page, maxChars: number, render: (v: unknown) => string
  * shrunk structurally (other fields kept); anything else is cut as text.
  */
 export function renderSafe(value: unknown, maxChars: number, knownSecrets: readonly (string | undefined)[] = []): string {
-  if (typeof value === 'string') return truncate(redactText(value, knownSecrets), maxChars);
-  const render = (v: unknown) => redactText(JSON.stringify(v) ?? 'null', knownSecrets);
+  const redact = (text: string) => redactText(text, knownSecrets);
+  if (typeof value === 'string') return truncate(redact(value), maxChars);
   const redacted = redactValue(value);
-  const text = render(redacted);
+  const text = redact(JSON.stringify(redacted) ?? 'null');
   if (text.length <= maxChars) return text;
-  return (isPage(redacted) && shrinkPage(redacted, maxChars, render)) || truncate(text, maxChars);
+  return (isPage(redacted) && shrinkPage(redacted, maxChars, redact)) || truncate(text, maxChars);
 }
