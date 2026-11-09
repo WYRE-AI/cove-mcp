@@ -74,25 +74,26 @@ function findEyJ(text: string, from: number, to: number): number {
   return -1;
 }
 
+/** A span [start, end) of text to replace with REDACTED; an empty span inserts it. */
+type Span = [number, number];
+
 /**
- * Redacts JWT-shaped tokens: three consecutive dot-separated segments of
+ * Spans of JWT-shaped tokens: three consecutive dot-separated segments of
  * [A-Za-z0-9_-], each at least 8 characters, the first counted from an "eyJ".
  * No word boundary is needed, so a token glued to other text still matches;
  * the text before its "eyJ" is kept. Back-to-back tokens are covered too: every
  * segment is tried as a header, so a token whose "eyJ" is glued onto (or sits
- * inside) a segment already matched is found, and a match starting inside
- * text already redacted just extends the redaction.
+ * inside) a segment already matched is found; overlapping spans are merged
+ * later.
  *
  * One forward pass, O(n): each maximal run of [A-Za-z0-9_.-] is scanned once
  * to record its segment bounds, then walked by segment index, each segment
- * searched for "eyJ" exactly once and only within itself; untouched text is
- * copied in slices. The regex this replaces
- * (\beyJ[...]{8,}\.[...]{8,}\.[...]{8,}\b) retried from every "eyJ" of a
- * long run such as "-eyJ-eyJ...", which is quadratic.
+ * searched for "eyJ" exactly once and only within itself. The regex this
+ * replaces (\beyJ[...]{8,}\.[...]{8,}\.[...]{8,}\b) retried from every "eyJ"
+ * of a long run such as "-eyJ-eyJ...", which is quadratic.
  */
-function redactJwts(text: string): string {
-  const out: string[] = [];
-  let copied = 0; // text[0, copied) is already in `out`
+function jwtSpans(text: string): Span[] {
+  const spans: Span[] = [];
   let i = 0;
   while (i < text.length) {
     if (!isTokenChar(text.charCodeAt(i))) {
@@ -111,22 +112,21 @@ function redactJwts(text: string): string {
     }
     starts.push(start);
     ends.push(i);
-    // Every segment is tried as a header, including those inside a match:
-    // skipping ahead after a match would miss a token whose header sits in
-    // the payload or signature just matched and that reaches further.
     for (let k = 0; k + 2 < starts.length; k++) {
       const at = findEyJ(text, starts[k], ends[k]);
       if (at >= 0 && ends[k] - at >= 11 && ends[k + 1] - starts[k + 1] >= 8 && ends[k + 2] - starts[k + 2] >= 8) {
-        if (at >= copied) out.push(text.slice(copied, at), REDACTED);
-        copied = ends[k + 2];
+        spans.push([at, ends[k + 2]]);
       }
     }
   }
-  out.push(text.slice(copied));
-  return out.join('');
+  return spans;
 }
 
 const BEARER = /\bBearer\s+[A-Za-z0-9._~+/-]+=*/gi;
+
+function bearerSpans(text: string): Span[] {
+  return [...text.matchAll(BEARER)].map((m): Span => [m.index, m.index + m[0].length]);
+}
 
 /** A quote as it appears in echoed text: `"`, `\"` (escaped JSON), `'`, or `&quot;` (HTML). */
 const QUOTE = String.raw`(?:\\?"|'|&quot;)`;
@@ -144,19 +144,104 @@ const SECRET_TEXT_FIELD = new RegExp(
 );
 
 /**
+ * Value spans of the secret fields, tried at every position a key can start,
+ * not only after the previous match: in `password='password='S'` the first
+ * match ends at the inner quote, and the field that starts inside it is the
+ * one holding `S`. Still linear: a value ends at the next quote of its kind,
+ * so the values of one quote kind never overlap.
+ */
+function secretFieldSpans(text: string): Span[] {
+  const spans: Span[] = [];
+  const re = new RegExp(SECRET_TEXT_FIELD);
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(text))) {
+    const quote = m[2].length;
+    spans.push([m.index + m[1].length + quote, m.index + m[0].length - quote]);
+    re.lastIndex = m.index + 1;
+  }
+  return spans;
+}
+
+/** Sorts spans and merges the overlapping ones. Each pass yields sorted spans, so this sort only merges a few runs. */
+function mergeSpans(spans: Span[]): Span[] {
+  const merged: Span[] = [];
+  for (const [start, end] of [...spans].sort((a, b) => a[0] - b[0] || b[1] - a[1])) {
+    const last = merged[merged.length - 1];
+    if (last && start < last[1]) last[1] = Math.max(last[1], end);
+    else merged.push([start, end]);
+  }
+  return merged;
+}
+
+/** Replaces merged, sorted spans with REDACTED. */
+function applySpans(text: string, spans: Span[]): string {
+  const out: string[] = [];
+  let copied = 0;
+  for (const [start, end] of spans) {
+    out.push(text.slice(copied, start), REDACTED);
+    copied = end;
+  }
+  out.push(text.slice(copied));
+  return out.join('');
+}
+
+/**
+ * Runs `pass` on `text` with `spans` already redacted and returns its spans in
+ * `text`'s coordinates. A span edge that falls inside a redacted span is
+ * widened to that whole span.
+ */
+function spansAfter(text: string, spans: Span[], pass: (text: string) => Span[]): Span[] {
+  const merged = mergeSpans(spans);
+  if (merged.length === 0) return [];
+  const derived = applySpans(text, merged);
+  // Each derived character's source in `text`: [from, to).
+  const from = new Int32Array(derived.length + 1);
+  const to = new Int32Array(derived.length + 1);
+  let d = 0;
+  let o = 0;
+  const copy = (until: number) => {
+    for (; o < until; o++, d++) {
+      from[d] = o;
+      to[d] = o + 1;
+    }
+  };
+  for (const [start, end] of merged) {
+    copy(start);
+    for (let r = 0; r < REDACTED.length; r++, d++) {
+      from[d] = start;
+      to[d] = end;
+    }
+    o = end;
+  }
+  copy(text.length);
+  from[d] = text.length;
+  return pass(derived).map(([start, end]): Span => [from[start], end > start ? to[end - 1] : from[start]]);
+}
+
+/**
  * Pattern-based redaction plus exact removal of any secrets known for this
- * request. Secret fields go first: that pass keeps the key and replaces only
- * the quoted value, so the token passes still see every token, while a token
- * match that runs on over a following key (`<jwt>.AccessToken = '...'`) can
- * no longer hide that key's value.
+ * request.
+ *
+ * Every pass finds its spans on the same text, and the union of all spans is
+ * redacted once, so no pass can hide another pass's match: a token match that
+ * runs on over a key (`Bearer password=...`, `<jwt>.AccessToken = '...'`) no
+ * longer keeps the field pass from that key's value, and a field match no
+ * longer cuts a token short. The field pass also runs on the text with Bearer
+ * tokens already redacted, the order main used: `Bearer\s+` can cross a line
+ * break, which a quoted value cannot, so only that order sees a value that
+ * spans the token. The other orders find nothing new: JWT spans hold no quote,
+ * whitespace or line break, and a redacted value cannot start a token.
  */
 export function redactText(text: string, knownSecrets: readonly (string | undefined)[] = []): string {
   let out = text;
   for (const secret of knownSecrets) {
     if (secret && secret.length >= 4) out = out.split(secret).join(REDACTED);
   }
-  out = out.replace(SECRET_TEXT_FIELD, `$1$2${REDACTED}$2`);
-  return redactJwts(out.replace(BEARER, REDACTED));
+  const bearer = bearerSpans(out);
+  return applySpans(
+    out,
+    mergeSpans([...bearer, ...jwtSpans(out), ...secretFieldSpans(out), ...spansAfter(out, bearer, secretFieldSpans)]),
+  );
 }
 
 export function truncate(text: string, maxChars: number): string {

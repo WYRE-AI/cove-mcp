@@ -45,6 +45,8 @@ describe('redaction is linear on adversarial input', () => {
     ['token=', repeat('token=')],
     ['"Password":', repeat('"Password":')],
     ['unterminated quoted value', repeat("visa:'x ")],
+    ['nested quoted keys', repeat("password='")],
+    ['Bearer before a key', repeat('Bearer password=')],
     ['key then whitespace', (n: number) => `token${' '.repeat(n)}`],
     ['I000', (n: number) => `I${'0'.repeat(n)}`],
   ])('redactText on %s', (_name, make) => {
@@ -247,5 +249,59 @@ describe('redaction coverage versus main (differential fuzz)', () => {
       if (secrets.some((s) => !before.includes(s) && after.includes(s))) leaks.push(text);
     }
     expect(leaks.slice(0, 5), `${leaks.length} inputs leak a secret main hid`).toEqual([]);
+  });
+});
+
+describe('no pass hides another pass match', () => {
+  // A token match that runs on over a key, and a field match that stops at a
+  // quote nested inside its value, each once hid the real value from the other pass.
+  it.each([
+    ["Bearer password='password='Summer2024x'", 'Summer2024x'],
+    ['Bearer visa:"QW":"Summer2024x"', 'Summer2024x'],
+    ["Authorization: Bearer token='apikey='Summer2024x' rejected", 'Summer2024x'],
+    ["eyJZPnrtapL.GzjkXW5p.password='password='SECRET'", 'SECRET'],
+    ["xeyJaaaaaaaa.bbbbbbbb.ccccccccpassword='x Bearer\nabc Summer2024x'", 'Summer2024x'],
+  ])('redactText(%j)', (text, secret) => {
+    expect(mainRedactText(text)).not.toContain(secret);
+    expect(redactText(text)).not.toContain(secret);
+  });
+
+  it('renderSafe on a page item and on a plain object', () => {
+    expect(renderSafe({ result: [{ Id: 1, note: "Bearer password='password='Summer2024x'" }] }, 5000)).not.toContain('Summer2024x');
+    expect(renderSafe({ note: 'Bearer visa:"QW":"Summer2024x"' }, 5000)).not.toContain('Summer2024x');
+  });
+
+  it('redacts a superset of what main redacted on a fixed corpus', () => {
+    // Every combination of a token-ish prefix, a (possibly nested) secret field
+    // and a tail. No word may show up in the output more often than on main.
+    const prefixes = ['', 'x ', 'Bearer ', 'Bearer\n', 'Authorization: Bearer ', 'eyJZPnrtapL.GzjkXW5p.', 'xeyJaaaaaaaa.bbbbbbbb.cccccccc', `${JWT}.`, JWT, 'note-'];
+    const fields = [
+      "password='Summer2024x'",
+      "password='password='Summer2024x'",
+      "token='apikey='Summer2024x'",
+      'visa:"QW":"Summer2024x"',
+      'visa:&quot;QW&quot;:&quot;Summer2024x&quot;',
+      String.raw`\"Password\":\"Summer2024x\"`,
+      '"Password":"Summer2024x"',
+      "AccessToken = 'Summer2024x'",
+      "password='x Bearer\nabc Summer2024x'",
+      "password='Summer2024x",
+      "'I03': 'Summer2024x'",
+    ];
+    const tails = ['', " don't", ' rejected', `.${JWT2}`, '"'];
+    const words = (s: string) => s.match(/[A-Za-z0-9]{3,}/g) ?? [];
+    const count = (s: string, w: string) => s.split(w).length - 1;
+    const leaks: string[] = [];
+    for (const p of prefixes) {
+      for (const f of fields) {
+        for (const t of tails) {
+          const text = p + f + t;
+          const before = mainRedactText(text);
+          const after = redactText(text);
+          if (words(text).some((w) => !REDACTED.includes(w) && count(after, w) > count(before, w))) leaks.push(text);
+        }
+      }
+    }
+    expect(leaks, `${leaks.length} of ${prefixes.length * fields.length * tails.length} inputs show a word more often than main`).toEqual([]);
   });
 });
