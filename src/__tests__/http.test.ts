@@ -1,6 +1,6 @@
 import { createHmac } from 'node:crypto';
 import type { Server } from 'node:http';
-import type { AddressInfo } from 'node:net';
+import { connect, type AddressInfo } from 'node:net';
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { resolveCredentials } from '../client.js';
 import { isGatewayMode, resetGatewayLock } from '../config.js';
@@ -180,6 +180,20 @@ describe('HTTP transport', () => {
     const body = await res.text();
     expect(JSON.parse(body)).toMatchObject({ status: 'ok', mode: 'gateway' });
     expect(body).not.toContain(FAKE_ENV_API_TOKEN);
+  });
+
+  it('answers 400 to a request target that is not a valid URL and keeps serving', async () => {
+    const port = await listen();
+    const raw = await new Promise<string>((resolve, reject) => {
+      const socket = connect(port, '127.0.0.1', () => socket.end('GET //h:99999/ HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n'));
+      let data = '';
+      socket.setEncoding('utf8');
+      socket.on('data', (chunk) => (data += chunk));
+      socket.on('end', () => resolve(data));
+      socket.on('error', reject);
+    });
+    expect(raw).toMatch(/^HTTP\/1\.1 400 /);
+    expect((await realFetch(`http://127.0.0.1:${port}/health`)).status).toBe(200);
   });
 
   it('rejects /mcp without a valid S2S header', async () => {

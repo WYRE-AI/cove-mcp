@@ -15,4 +15,7 @@ regexes = [
   '''^cove-eval-token-not-real-0000$''',
   '''^gw-token-only-in-header-Zx81$''',
   '''^test-s2s-7Hq2Lw9Zr4Kx8Mv3Nb6Pc1Td5Fg0Yj$''',
+  # Synthetic HS256 JWT in src/__tests__/redos.test.ts ({"sub":"1234567890"},
+  # made-up signature). It is in commit history, so only an exact entry clears it.
+  '''^eyJhbGciOiJIUzI1NiJ9\.eyJzdWIiOiIxMjM0NTY3ODkwIn0\.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U$''',
 ]
