@@ -6,6 +6,10 @@ import { REDACTED, redactText, renderSafe } from '../redact.js';
  * bodies up to the 4 MiB upstream cap), so it must stay linear in the input
  * length. Each case is probed small first, so a quadratic implementation
  * fails in seconds instead of hanging the suite for minutes.
+ *
+ * The real check is the 4M/1M time ratio. The absolute bounds are only
+ * backstops against catastrophic (seconds-long) runs and are kept loose,
+ * because shared CI runners are often several times slower than a laptop.
  */
 const PROBE = 100_000;
 const SMALL = 1_000_000;
@@ -22,12 +26,13 @@ function bestMs(fn: () => unknown, runs = 3): number {
 }
 
 function expectLinear(make: (n: number) => string, run: (s: string) => unknown): void {
-  expect(bestMs(() => run(make(PROBE)), 1), 'probe at 100k chars').toBeLessThan(100);
+  // The old quadratic regex took about 290 s on 1M chars, so about 3 s on 100k.
+  expect(bestMs(() => run(make(PROBE)), 1), 'probe at 100k chars').toBeLessThan(1_000);
   const small = make(SMALL);
   const large = make(LARGE);
   const t1 = bestMs(() => run(small));
   const t4 = bestMs(() => run(large));
-  expect(t4, '4M chars').toBeLessThan(500);
+  expect(t4, '4M chars').toBeLessThan(5_000);
   // Linear work is ~4x; floor t1 so timer noise on a fast run cannot fail the ratio.
   expect(t4 / Math.max(t1, 5), `time(4M)/time(1M) = ${t4.toFixed(1)}/${t1.toFixed(1)}`).toBeLessThan(8);
 }
