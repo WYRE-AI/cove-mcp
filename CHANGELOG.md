@@ -24,6 +24,7 @@ Released versions are appended by semantic-release from Conventional Commits.
 - `cove_partner_children_list` no longer claims to list children: without the undocumented `range` Cove may return only `ActualChildCount`, and the description points to `cove_partners_list` and `cove_partner_tree_get`.
 - The shared `Login` no longer runs under the cancellation signal of whichever call started it, so cancelling one call cannot fail concurrent calls for the same credential.
 - When not even the first list item fits the response cap, the page now carries the start of that item as marked text (`first_item_cut`) with the other top-level fields, instead of an empty `result` with no usable hint.
+- The redaction linearity tests no longer fail on slow CI runners: they rely on the 4M/1M time ratio, and the absolute bounds are loose backstops (100k probe under 1 s, 4M under 5 s instead of 100 ms and 500 ms).
 
 ### Security
 
