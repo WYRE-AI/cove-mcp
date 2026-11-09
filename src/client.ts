@@ -22,6 +22,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash, randomUUID } from 'node:crypto';
 import { validateCredentials } from './auth.js';
 import { API_TOKEN_ENV, isGatewayMode, maxUpstreamBytes, PARTNER_ENV, requestTimeoutMs, USERNAME_ENV } from './config.js';
+import { redactText } from './redact.js';
 import { ArgumentError, CoveApiError, CredentialError, type CoveCredentials } from './types.js';
 import { VERSION } from './version.js';
 
@@ -157,10 +158,16 @@ function roll(session: Session, visa: unknown): void {
   }
 }
 
-/** A fresh visa for this session: the cached one if under 14 minutes old, else one Login shared by every concurrent caller. */
+/**
+ * A fresh visa for this session: the cached one if under 14 minutes old, else
+ * one Login shared by every concurrent caller. The shared Login runs outside
+ * any caller's cancellation signal (only the timeout applies), so one
+ * cancelled request cannot fail the others waiting on it.
+ */
 function currentVisa(session: Session, c: CoveCredentials): Promise<string> {
   if (session.visa && Date.now() - session.issuedAt < VISA_TTL_MS) return Promise.resolve(session.visa);
-  session.login ??= login(c)
+  session.login ??= callerSignal
+    .exit(() => login(c))
     .then((visa) => {
       roll(session, visa);
       return visa;
@@ -181,8 +188,9 @@ interface Envelope {
 
 async function login(c: CoveCredentials): Promise<string> {
   const id = newRequestId();
-  const env = await post({ jsonrpc: '2.0', method: 'Login', params: { partner: c.partner, username: c.username, password: c.apiToken }, id }, 'Login', id);
-  if (env.error) throw rpcError(env.error, 'Login', id);
+  const secrets = [c.apiToken];
+  const env = await post({ jsonrpc: '2.0', method: 'Login', params: { partner: c.partner, username: c.username, password: c.apiToken }, id }, 'Login', id, secrets);
+  if (env.error) throw rpcError(env.error, 'Login', id, [...secrets, stringOrUndefined(env.visa)]);
   if (typeof env.visa !== 'string' || env.visa.length === 0 || env.visa.length > MAX_VISA_LENGTH) {
     throw new CoveApiError(`Cove Login succeeded but returned no usable visa (request_id: ${id}).`, undefined, id);
   }
@@ -201,9 +209,10 @@ export async function callCove(creds: CoveCredentials, method: string, params: R
 
   const invoke = async (visa: string) => {
     const id = newRequestId();
-    const env = await post({ jsonrpc: '2.0', visa, method, params, id }, method, id);
+    // The visa is a bearer token for the API user's full role, so it is redacted from any vendor text that echoes it.
+    const env = await post({ jsonrpc: '2.0', visa, method, params, id }, method, id, [visa]);
     roll(session, env.visa);
-    if (env.error) throw rpcError(env.error, method, id);
+    if (env.error) throw rpcError(env.error, method, id, [visa, stringOrUndefined(env.visa)]);
     return env.result ?? null;
   };
 
@@ -221,6 +230,13 @@ function newRequestId(): string {
   return `cove-mcp-${randomUUID()}`;
 }
 
+function stringOrUndefined(value: unknown): string | undefined {
+  return typeof value === 'string' ? value : undefined;
+}
+
+/** Secrets sent with or returned by one request (API token, visa), removed by exact match from vendor error text. */
+type Secrets = readonly (string | undefined)[];
+
 /** The fixed endpoint, re-checked so no future change can point a request anywhere else. */
 export function endpointUrl(): URL {
   const url = new URL(COVE_PATH, COVE_ORIGIN);
@@ -230,7 +246,7 @@ export function endpointUrl(): URL {
   return url;
 }
 
-async function post(body: Record<string, unknown>, method: string, requestId: string): Promise<Envelope> {
+async function post(body: Record<string, unknown>, method: string, requestId: string, secrets: Secrets): Promise<Envelope> {
   const headers: Record<string, string> = {
     'content-type': 'application/json',
     accept: 'application/json',
@@ -253,7 +269,7 @@ async function post(body: Record<string, unknown>, method: string, requestId: st
     await res.body?.cancel().catch(() => undefined);
     throw new CoveApiError(`Cove API answered ${method} with a redirect (HTTP ${res.status}); refusing to follow it.`, res.status, requestId);
   }
-  if (!res.ok) throw await httpError(res, method, requestId);
+  if (!res.ok) throw await httpError(res, method, requestId, secrets);
 
   const text = await readBoundedText(res, maxUpstreamBytes());
   let parsed: unknown;
@@ -270,10 +286,15 @@ async function post(body: Record<string, unknown>, method: string, requestId: st
 
 const MAX_VENDOR_MESSAGE = 1000;
 
-function rpcError(error: NonNullable<Envelope['error']>, method: string, requestId: string): CoveApiError {
+/** Vendor text is redacted (known secrets and secret-shaped fields) before it is cut, so no secret survives as a prefix. */
+function vendorText(text: string, secrets: Secrets): string {
+  return redactText(text, secrets).slice(0, MAX_VENDOR_MESSAGE);
+}
+
+function rpcError(error: NonNullable<Envelope['error']>, method: string, requestId: string, secrets: Secrets): CoveApiError {
   const code = typeof error.code === 'number' ? error.code : undefined;
   const data = typeof error.data === 'number' ? error.data : undefined;
-  const message = typeof error.message === 'string' ? error.message.slice(0, MAX_VENDOR_MESSAGE) : undefined;
+  const message = typeof error.message === 'string' ? vendorText(error.message, secrets) : undefined;
   const hint =
     data === BAD_LOGIN
       ? ': unknown partner/username or bad API token. The partner must be the full customer name exactly as shown in the Cove console customer list, the username is the API user login name, and the token is that API user\'s token'
@@ -290,7 +311,7 @@ function rpcError(error: NonNullable<Envelope['error']>, method: string, request
   return new CoveApiError(parts.filter(Boolean).join(' '), undefined, requestId, code, data);
 }
 
-async function httpError(res: Response, method: string, requestId: string): Promise<CoveApiError> {
+async function httpError(res: Response, method: string, requestId: string, secrets: Secrets): Promise<CoveApiError> {
   const body = await readBoundedText(res, 64 * 1024).catch(() => '');
   const headerId = res.headers.get('x-request-id') ?? res.headers.get('request-id') ?? undefined;
   const status = res.status;
@@ -298,7 +319,7 @@ async function httpError(res: Response, method: string, requestId: string): Prom
   const retryAfter = status === 429 ? Number.parseInt(res.headers.get('retry-after') ?? '', 10) : Number.NaN;
   const parts = [
     `Cove API error (HTTP ${status}) on ${method}${hint}.`,
-    body.trim() ? body.trim().slice(0, MAX_VENDOR_MESSAGE) : undefined,
+    body.trim() ? vendorText(body.trim(), secrets) : undefined,
     Number.isFinite(retryAfter) ? `Retry after ${retryAfter}s.` : undefined,
     `(request_id: ${headerId ?? requestId})`,
   ];

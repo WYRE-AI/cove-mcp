@@ -33,7 +33,7 @@
         },
         {
           "name": "COVE_API_TOKEN",
-          "description": "Cove API user token (shown once at creation). Create the API user with the Supporter role, not SuperUser.",
+          "description": "Cove API user token (shown once at creation). Create the API user with the Supporter role (never SuperUser); the audit log tool (cove_audit_actions_list) needs the Administrator role.",
           "isRequired": true,
           "isSecret": true,
           "format": "string"

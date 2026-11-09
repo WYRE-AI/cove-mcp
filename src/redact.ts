@@ -3,42 +3,47 @@
  * Order matters: redact first, then truncate, so a secret straddling the
  * truncation boundary can never survive as a partial prefix.
  *
- * Cove read responses carry plaintext secrets under fixed field names:
- * AccountInfo (EnumerateAccounts, GetAccountInfoById) returns each device's
- * `Password` and installation `Token`, UserInfo has `Password`, storage node
- * `CommonInfo` has `Password`, statistics column I3 (legacy QW) is the device
- * password, and every JSON-RPC envelope has a `visa` (session token). Any
- * non-empty value under those keys is replaced, whatever its type. The API
- * token in use is also removed by exact match.
+ * Cove read responses carry plaintext secrets: AccountInfo (EnumerateAccounts,
+ * GetAccountInfoById) returns each device's `Password` and installation
+ * `Token`, UserInfo has `Password`, storage node `CommonInfo` has `Password`,
+ * statistics column I3 (legacy QW) is the device password, and every JSON-RPC
+ * envelope has a `visa` (session token). Keys are matched by pattern, not
+ * exact name, so `PasswordHash`, `AccessToken`, `SecurityCode` and the like
+ * are caught too, and JSON-encoded string fields (profile data) are parsed and
+ * redacted the same way. Any non-empty value under a matching key is
+ * replaced, whatever its type. Secrets known for the request (the API token,
+ * the visa) are also removed by exact match.
  */
 
 export const REDACTED = '[REDACTED]';
 
-/** Normalized (lower-case, no `_`/`-`) key names whose values are credentials. */
-const SENSITIVE_KEYS = new Set([
-  'password',
-  'token',
-  'visa',
-  'apitoken',
-  'xcoveapitoken',
-  'apikey',
-  'authorization',
-  'secret',
-  'clientsecret',
-  'passphrase',
-  'encryptionkey',
-  // Statistics column code for the device password (new and legacy notation).
-  'i3',
-  'qw',
-]);
+/** A key holds a credential if, lower-cased with `_`, `-` and spaces removed, it contains one of these. */
+const SENSITIVE_KEY_PART =
+  /pass(?:word|phrase)|token|secret|visa|privatekey|securitycode|encryptionkey|authorization|apikey|accesskey|credential|takeoverguid|autologin/;
+
+/** Statistics column code for the device password: I3 with any zero padding (I03), or legacy QW. */
+const PASSWORD_COLUMN = /^(?:i0*3|qw)$/;
 
 function isSensitiveKey(key: string): boolean {
-  return SENSITIVE_KEYS.has(key.toLowerCase().replace(/[_-]/g, ''));
+  const k = key.toLowerCase().replace(/[\s_-]/g, '');
+  return SENSITIVE_KEY_PART.test(k) || PASSWORD_COLUMN.test(k);
+}
+
+/** A string holding a JSON object or array is parsed, redacted, and re-serialized; anything else is returned as is. */
+function redactJsonString(s: string, depth: number): string {
+  const t = s.trim();
+  if (!t.startsWith('{') && !t.startsWith('[')) return s;
+  try {
+    return JSON.stringify(redactValue(JSON.parse(t), depth + 1));
+  } catch {
+    return s;
+  }
 }
 
 /** Recursively replaces values under credential-named keys. Returns a new value; the input is not mutated. */
 export function redactValue(value: unknown, depth = 0): unknown {
   if (depth > 64) return REDACTED;
+  if (typeof value === 'string') return redactJsonString(value, depth);
   if (Array.isArray(value)) return value.map((v) => redactValue(v, depth + 1));
   if (value && typeof value === 'object') {
     const out: Record<string, unknown> = {};
@@ -55,8 +60,20 @@ const TEXT_PATTERNS: RegExp[] = [
   /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g,
 ];
 
-/** A visa, password or token echoed as JSON text inside a message, e.g. `"visa":"..."`. */
-const JSON_SECRET_FIELD = /("(?:visa|password|token)"\s*:\s*)"[^"]*"/gi;
+/** A quote as it appears in echoed text: `"`, `\"` (escaped JSON), `'`, or `&quot;` (HTML). */
+const QUOTE = String.raw`(?:\\?"|'|&quot;)`;
+
+/**
+ * A credential-named key echoed with a quoted value inside a message, e.g.
+ * `"visa":"..."`, `{\"Password\":\"...\"}`, `'visa': '...'`, `&quot;I03&quot;:&quot;...&quot;`.
+ * Group 1 is the key and separator, group 2 the value's opening quote. The
+ * key affixes are bounded so a long run of word characters cannot make the
+ * match quadratic.
+ */
+const SECRET_TEXT_FIELD = new RegExp(
+  String.raw`((?<![\w-])${QUOTE}?(?:[\w-]{0,32}(?:${SENSITIVE_KEY_PART.source})[\w-]{0,32}|I0*3|QW)${QUOTE}?\s*[:=]\s*)(\\?"|'|&quot;)(?:(?!\2).)*?\2`,
+  'gi',
+);
 
 /** Pattern-based redaction plus exact removal of any secrets known for this request. */
 export function redactText(text: string, knownSecrets: readonly (string | undefined)[] = []): string {
@@ -65,7 +82,7 @@ export function redactText(text: string, knownSecrets: readonly (string | undefi
     if (secret && secret.length >= 4) out = out.split(secret).join(REDACTED);
   }
   for (const pattern of TEXT_PATTERNS) out = out.replace(pattern, REDACTED);
-  return out.replace(JSON_SECRET_FIELD, `$1"${REDACTED}"`);
+  return out.replace(SECRET_TEXT_FIELD, `$1$2${REDACTED}$2`);
 }
 
 export function truncate(text: string, maxChars: number): string {

@@ -20,7 +20,7 @@ type Common = { description: string; wire: string; required?: boolean };
 
 export type Param =
   | (Common & { type: 'id' })
-  | (Common & { type: 'integer'; minimum: number; maximum?: number })
+  | (Common & { type: 'integer'; minimum: number; maximum?: number; /** Sent when the argument is omitted. */ default?: number })
   | (Common & { type: 'timestamp' })
   | (Common & { type: 'string'; enum?: readonly string[] })
   | (Common & { type: 'boolean' })
@@ -50,7 +50,13 @@ function schemaFor(p: Param): Record<string, unknown> {
     case 'id':
       return { type: 'integer', minimum: 1, maximum: MAX_ID, description };
     case 'integer':
-      return { type: 'integer', minimum: p.minimum, ...(p.maximum !== undefined ? { maximum: p.maximum } : {}), description };
+      return {
+        type: 'integer',
+        minimum: p.minimum,
+        ...(p.maximum !== undefined ? { maximum: p.maximum } : {}),
+        ...(p.default !== undefined ? { default: p.default } : {}),
+        description,
+      };
     case 'timestamp':
       return { type: 'integer', minimum: 0, description };
     case 'string':
@@ -149,7 +155,7 @@ function setPath(target: Record<string, unknown>, path: string, value: unknown):
 export function buildParams(spec: Method, args: ToolArgs): Record<string, unknown> {
   const out = structuredClone(spec.fixed ?? {}) as Record<string, unknown>;
   for (const [key, p] of Object.entries(spec.params ?? {})) {
-    const value = args[key];
+    const value = args[key] ?? (p.type === 'integer' ? p.default : undefined);
     if (value === undefined || value === null) {
       if (p.required) throw new ArgumentError(`"${key}" is required.`);
       continue;

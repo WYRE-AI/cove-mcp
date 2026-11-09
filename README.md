@@ -40,26 +40,31 @@ Every tool calls one side-effect-free method of the Cove JSON-RPC API at the fix
 
 The whole catalog is one table in [`src/tools/catalog.ts`](src/tools/catalog.ts). The client sends only methods on the allow-list in [`src/client.ts`](src/client.ts); every one of them is marked `IsConstant` in the official schema (`Schema_23.3.json`). There is no generic "call any method" tool.
 
-**Backup health.** `cove_device_statistics_list` is the main tool. Ask for column codes such as `I1` (device name), `I18` (computer name), `I14` (used storage, bytes), `I78` (active data sources), `D09F00` (last session status), and `D09F09` (last successful session, Unix seconds). `cove_columns_list` lists the codes available to a customer. Column `I3` (legacy `QW`) is the device's plaintext password: it is refused in `columns`, `totals`, `filter`, and `order_by`, and redacted if it ever comes back.
+**Backup health.** `cove_device_statistics_list` is the main tool. Ask for column codes such as `I1` (device name), `I18` (computer name), `I14` (used storage, bytes), `I78` (active data sources), `D09F00` (last session status), and `D09F09` (last successful session, Unix seconds). `cove_columns_list` lists the codes available to a customer. Column `I3` (legacy `QW`) is the device's plaintext password: it is refused in `columns`, `totals`, `filter`, and `order_by` under any zero padding (`I03`), and redacted if it ever comes back. The `ANY` pseudo-column (match across all columns) is refused too, since it is not documented whether it includes `I3`; filter on a named column such as `I1` instead.
 
-**Pagination.** `cove_device_statistics_list` takes Cove's own `start_record_number` and `records_count` and makes one call per tool call; it never pages automatically. Cove documents no maximum for `RecordsCount`, so this server caps it at 1000 (the audit feed's `count_limit` and the tree's `children_limit` are capped the same way). The other list methods have no paging parameters in the Cove API.
+**Pagination.** `cove_device_statistics_list` takes Cove's own `start_record_number` and `records_count` and makes one call per tool call; it never pages automatically. Cove documents no default or maximum for `RecordsCount`, so this server sends `StartRecordNumber=0` and `RecordsCount=100` when they are omitted and caps `RecordsCount` at 1000. The audit feed's `count_limit` defaults to 100 and is capped at 1000; the tree's `children_limit` is capped at 1000. The other list methods have no paging parameters in the Cove API.
 
 **Large results.** When a list is larger than `COVE_MAX_RESPONSE_CHARS`, items are dropped from the end of `result` until it fits; every other field (for example `totalStatistics`) is kept, and the response adds `truncated: true`, `returned_items`, `total_items_in_page`, and a `truncation_hint`.
 
-**Parameters.** Tool arguments are snake_case and map to Cove's case-sensitive names (`partner_id` -> `partnerId`, `records_count` -> `query.RecordsCount`). IDs must be positive 32-bit integers; anything else (`"../1"`, `"1 OR 1"`) is refused before any request. Enums (`selection_mode`, partner `states`/`levels`/`sort_order`, partner `fields`, audit `entity`/`operation`/`result`) are checked against the schema. Timestamps are Unix seconds; sizes are bytes.
+**Parameters.** Tool arguments are snake_case and map to Cove's case-sensitive names (`partner_id` -> `partnerId`, `records_count` -> `query.RecordsCount`). IDs must be positive 32-bit integers; anything else (`"../1"`, `"1 OR 1"`) is refused before any request. Enums (`selection_mode`, partner `states`/`levels`/`sort_order`, partner `fields`, audit `entity`/`operation`/`result`) are checked against the schema. Timestamps are Unix seconds. Statistics column sizes (for example `I14`) are bytes; `cove_storage_statistics_list` returns megabytes (`TotalStorageInMb`, `UsedStorageInMb`, and so on).
 
 **Errors.** Cove answers errors with HTTP 200 and a JSON-RPC `error`. Tool errors keep the Cove error number, JSON-RPC code, message, and the `request_id` (the JSON-RPC `id` this server sent, which Cove echoes). Known errors get a hint: `2100` (bad partner, username, or token), `13501` (the API user's role does not permit the method), `1701` (visa rejected even after a fresh login).
 
 ## Authentication
 
-Cove has no header or OAuth auth. Create an **API user** in the Cove Management Console under **Management > Users > API Users > Add API user**. Pick the customer, a login name (Cove appends a suffix), and a role. Use the **Supporter** role, never SuperUser, and leave **Security Officer** off. The token is shown only once.
+Cove has no header or OAuth auth. Create an **API user** in the Cove Management Console under **Management > Users > API Users > Add API user**. Pick the customer, a login name (Cove appends a suffix), and a role. Never use SuperUser, and leave **Security Officer** off. The token is shown only once.
+
+| Role | What works |
+| --- | --- |
+| **Supporter** (recommended) | Every tool except `cove_audit_actions_list`. The storage-node tools (`cove_storage_nodes_list`, `cove_storage_node_get`, `cove_storage_nodes_by_device_list`) are not yet confirmed against a live Supporter API user. |
+| **Administrator** | Also `cove_audit_actions_list`. N-able's user-roles page grants "View user actions logs" only to SuperUser and Administrator, so with any other role the audit tool returns error `13501`. |
 
 The server exchanges the three values for a session token (a "visa") with the `Login` method. The token travels only in that request body. Every later call carries the visa in the body. A visa lasts 15 minutes and each response returns a new one, so the server:
 
 - caches the visa per credential tuple (a SHA-256 of partner, username, and token; tenants never share a visa);
 - rolls it forward from every response and logs in again after 14 minutes;
 - logs in again and retries once on error `1701`;
-- runs at most one `Login` at a time per credential, so concurrent calls do not race.
+- runs at most one `Login` at a time per credential, so concurrent calls do not race; that shared `Login` is bound only by the request timeout, so one cancelled call cannot fail the others waiting on it.
 
 | Mode | Where the API user comes from |
 | --- | --- |
@@ -120,14 +125,16 @@ docker compose up --build
 - Fixed upstream endpoint; no base-URL override exists, and the URL is re-checked before every request.
 - Only allow-listed read methods can be sent. Every `Add*`, `Modify*`, `Remove*`, `Set*`, and `Reset*` method, and the secret-returning methods (`GetEncryptionKeyByPassphrase`, `GetAutoLoginUrl`, `GetUserPassport`, `GetAutoDeployCommandLine`, `GetRemoteClientConnectionLocator`, `EnumerateAccountRemoteAccessEndpoints`, `GetAccountInfoByToken`), and the methods that need a device password (`GetAccountInfo`, `GetAccountId`) are refused.
 - Redirects are never followed; any 3xx is an error.
-- Device `Password` and `Token`, user `Password`, storage-node `Password`, column `I3`/`QW`, and every `visa` are redacted from tool output, whatever their type. The API token in use is redacted by exact match from output, errors, and logs. Unexpected internal errors are reported generically.
+- Redaction matches key names by pattern (anything containing `password`, `passphrase`, `token`, `secret`, `visa`, `privatekey`, `securitycode`, `encryptionkey`, `authorization`, `apikey`, `accesskey`, `credential`, `takeoverguid`, or `autologin`, plus column `I3` with any zero padding and `QW`), whatever the value's type. String fields that hold JSON (for example profile data) are parsed and redacted the same way. Vendor error text is also scrubbed of secret-shaped fields in plain, backslash-escaped, single-quoted, and HTML-escaped form.
+- The API token and the visa (a 15-minute bearer token for the API user's role) are removed by exact match from vendor error text, and the API token also from output and logs. API tokens shorter than 8 characters are refused. Unexpected internal errors are reported generically.
 - HTTP fails closed without a real `CONDUIT_S2S_SECRET`; S2S verification is the fleet's shared `s2s-verify.ts`.
 - Only arguments declared in a tool's schema reach the handler.
 
 ## Not covered
 
-- `EnumerateChildPartners` takes a `range` (`OptionalRange<size_t>`) whose wire format is not documented, so it is not exposed. Use `cove_device_statistics_list` for paged device lists.
-- `EnumeratePartnerProperties` and `EnumerateUserRoles` are sent with no parameters, as the schema declares. The guide samples pass a `partnerId`; whether Cove uses it is unconfirmed.
+- `EnumerateChildPartners` takes a `range` (`OptionalRange<size_t>`) whose wire format is not documented, so it is not exposed. The guide's own sample without `range` returns `ActualChildCount` with `Children: null`, so `cove_partner_children_list` is described as a count and points the model at `cove_partners_list` or `cove_partner_tree_get` for the list itself. Use `cove_device_statistics_list` for paged device lists.
+- `EnumeratePartnerProperties` is sent with no parameters, as the schema declares. `cove_user_roles_list` takes an optional `partner_id` because the guide sends `partnerId` although the schema declares no parameters; whether Cove uses it is unconfirmed.
+- Before this server is unhidden, capture one live response per tool from a sandbox Cove tenant and add each as a redaction regression fixture; the current fixtures follow the official samples only.
 - The MSP Billing REST API (Limited Preview) is out of scope.
 - The JSON-RPC schema is labelled beta, and Cove documents no rate limits.
 

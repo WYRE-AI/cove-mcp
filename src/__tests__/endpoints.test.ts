@@ -117,7 +117,7 @@ describe('every tool sends the documented method and params', () => {
   });
 
   it('the audit feed always sends an actionInfo struct, even with no filters', async () => {
-    expect(await sent('cove_audit_actions_list', { from: 0, to: 10 })).toEqual({ method: 'EnumerateAuditActions', params: { actionInfo: {}, from: 0, to: 10 } });
+    expect(await sent('cove_audit_actions_list', { from: 0, to: 10 })).toEqual({ method: 'EnumerateAuditActions', params: { actionInfo: {}, from: 0, to: 10, countLimit: 100 } });
   });
 
   it('accepts IDs given as digit strings', async () => {
@@ -132,7 +132,7 @@ describe('pagination is passed through, never automatic', () => {
   });
 
   it('caps records_count at 1000, count_limit at 1000 and children_limit at 1000', async () => {
-    expect((await sent('cove_device_statistics_list', { partner_id: 1, records_count: 50_000 })).params).toEqual({ query: { PartnerId: 1, RecordsCount: 1000 } });
+    expect((await sent('cove_device_statistics_list', { partner_id: 1, records_count: 50_000 })).params).toEqual({ query: { PartnerId: 1, StartRecordNumber: 0, RecordsCount: 1000 } });
     expect((await sent('cove_audit_actions_list', { from: 0, to: 1, count_limit: 99_999 })).params).toMatchObject({ countLimit: 1000 });
     expect((await sent('cove_partner_tree_get', { partner_id: 1, children_limit: 5000 })).params).toMatchObject({ childrenLimit: 1000 });
   });
@@ -199,7 +199,9 @@ describe('argument validation (no upstream call on failure)', () => {
   });
 
   it('does not mistake other columns containing "I3" for the password column', async () => {
-    expect((await sent('cove_device_statistics_list', { partner_id: 1, columns: ['I32', 'D01F03'] })).params).toEqual({ query: { PartnerId: 1, Columns: ['I32', 'D01F03'] } });
+    expect((await sent('cove_device_statistics_list', { partner_id: 1, columns: ['I32', 'D01F03'] })).params).toEqual({
+      query: { PartnerId: 1, Columns: ['I32', 'D01F03'], StartRecordNumber: 0, RecordsCount: 100 },
+    });
   });
 
   it('rejects non-boolean booleans', async () => {

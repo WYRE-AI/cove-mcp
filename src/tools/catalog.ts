@@ -38,22 +38,33 @@ function partnerFilter(): Record<string, Param> {
     name_pattern: { type: 'string', wire: 'partnerFilter.NamePattern', description: 'Only customers whose name matches this text.' },
     levels: { type: 'string_array', wire: 'partnerFilter.Levels', enum: PARTNER_LEVELS, description: 'Only customers at these levels.' },
     sort_order: { type: 'string', wire: 'partnerFilter.SortOrder', enum: PARTNER_SORT, description: 'Sort order of the returned customers.' },
+    external_code_pattern: {
+      type: 'string',
+      wire: 'partnerFilter.ExternalCodePattern',
+      description: 'Only customers whose external code (e.g. a PSA or RMM ID) matches this text.',
+    },
   };
 }
 
 /**
  * Column I3 (legacy QW) is the device's plaintext password. It is refused in
  * Columns, Totals, Filter and OrderBy (a filter on it would be a password
- * oracle), and any I3/QW value that still comes back is redacted.
+ * oracle) under any zero padding (I03), and any I3/QW value that still comes
+ * back is redacted. The ANY pseudo-column matches across columns and it is
+ * not documented whether that includes I3, so it is refused as well.
  */
-const SECRET_COLUMN = /(^|[^A-Za-z0-9])(I3|QW)(?![A-Za-z0-9])/i;
+const SECRET_COLUMN = /(^|[^A-Za-z0-9])(I0*3|QW)(?![A-Za-z0-9])/i;
+const ANY_COLUMN = /(^|[^A-Za-z0-9])ANY(?![A-Za-z0-9])/i;
 
 function refuseSecretColumns(args: ToolArgs): void {
   for (const key of ['columns', 'totals', 'filter', 'order_by']) {
     const value = args[key];
-    const items = Array.isArray(value) ? value : [value];
-    if (items.some((v) => typeof v === 'string' && SECRET_COLUMN.test(v))) {
+    const items = (Array.isArray(value) ? value : [value]).filter((v): v is string => typeof v === 'string');
+    if (items.some((v) => SECRET_COLUMN.test(v))) {
       throw new ArgumentError(`"${key}" refers to column I3/QW (device password), which this server never reads.`);
+    }
+    if (items.some((v) => ANY_COLUMN.test(v))) {
+      throw new ArgumentError(`"${key}" uses the ANY pseudo-column, which may include the device password column; name a specific column such as I1.`);
     }
   }
 }
@@ -124,7 +135,7 @@ const METHODS: Method[] = [
       filter: {
         type: 'string',
         wire: 'query.Filter',
-        description: "Cove filter expression, e.g. \"I78 =~ '*D01*'\" or \"ANY =~ 'Device*'\".",
+        description: "Cove filter expression on named columns, e.g. \"I78 =~ '*D01*'\" or \"I1 =~ 'Device*'\". The ANY pseudo-column and column I3/QW are refused.",
       },
       excluded_partners: { type: 'id_array', wire: 'query.ExcludedPartners', description: 'Customer IDs to leave out.' },
       selection_mode: {
@@ -134,13 +145,20 @@ const METHODS: Method[] = [
         description: 'Merged (one row per device) or PerInstallation.',
       },
       labels: { type: 'id_array', wire: 'query.Labels', description: 'Only devices with these label IDs.' },
-      start_record_number: { type: 'integer', wire: 'query.StartRecordNumber', minimum: 0, description: 'Zero-based offset of the first device to return.' },
+      start_record_number: {
+        type: 'integer',
+        wire: 'query.StartRecordNumber',
+        minimum: 0,
+        default: 0,
+        description: 'Zero-based offset of the first device to return (default 0).',
+      },
       records_count: {
         type: 'integer',
         wire: 'query.RecordsCount',
         minimum: 1,
         maximum: 1000,
-        description: 'Devices per page (1-1000; larger values are capped by this server, Cove documents no maximum).',
+        default: 100,
+        description: 'Devices per page (1-1000, default 100; larger values are capped by this server, Cove documents no maximum or default).',
       },
       order_by: { type: 'string', wire: 'query.OrderBy', description: 'Sort expression, e.g. a column code.' },
       totals: {
@@ -191,7 +209,8 @@ const METHODS: Method[] = [
   {
     name: 'cove_partner_children_list',
     method: 'EnumerateChildPartners',
-    description: 'List the child customers of a customer (EnumerateChildPartners), optionally filtered by state, level, or name.',
+    description:
+      'Count the child customers of a customer (EnumerateChildPartners), optionally filtered by state, level, name, or external code. This server does not send the paging range, and without it Cove may return only the node with ActualChildCount and Children null; that does not mean there are no children. To list the children use cove_partners_list or cove_partner_tree_get.',
     params: { partner_id: partnerId(), fields: fields(), ...partnerFilter() },
   },
   {
@@ -258,7 +277,8 @@ const METHODS: Method[] = [
   {
     name: 'cove_storage_statistics_list',
     method: 'EnumerateStorageStatistics',
-    description: 'Storage usage statistics for a customer, for capacity and growth reporting (EnumerateStorageStatistics). Sizes are bytes.',
+    description:
+      'Storage usage statistics for a customer, for capacity and growth reporting (EnumerateStorageStatistics). Sizes are megabytes (the *InMb fields, e.g. UsedStorageInMb), unlike statistics column I14, which is bytes.',
     params: { partner_id: partnerId() },
   },
   {
@@ -301,17 +321,18 @@ const METHODS: Method[] = [
     name: 'cove_user_roles_list',
     method: 'EnumerateUserRoles',
     description: 'List the system user roles, e.g. SuperUser, Administrator, Manager, Operator, Supporter (EnumerateUserRoles).',
+    params: { partner_id: id('partnerId', 'Customer whose roles to list; the guide sends it, the schema does not declare it', false) },
   },
   {
     name: 'cove_audit_actions_list',
     method: 'EnumerateAuditActions',
     description:
-      'Audit log of console and API actions between two Unix timestamps (EnumerateAuditActions), optionally filtered by customer, user, entity, operation, or result. count_limit bounds the result (capped at 1000).',
+      'Audit log of console and API actions between two Unix timestamps (EnumerateAuditActions), optionally filtered by customer, user, entity, operation, or result. count_limit bounds the result (default 100, capped at 1000). Needs an API user role with "View user actions logs" (Administrator or SuperUser); other roles get error 13501.',
     fixed: { actionInfo: {} },
     params: {
       from: { type: 'timestamp', wire: 'from', required: true, description: 'Start of the window, Unix seconds.' },
       to: { type: 'timestamp', wire: 'to', required: true, description: 'End of the window, Unix seconds.' },
-      count_limit: { type: 'integer', wire: 'countLimit', minimum: 1, maximum: 1000, description: 'Maximum actions to return (1-1000; capped).' },
+      count_limit: { type: 'integer', wire: 'countLimit', minimum: 1, maximum: 1000, default: 100, description: 'Maximum actions to return (1-1000, default 100; capped).' },
       include_all_sub_partners: { type: 'boolean', wire: 'includeAllSubPartners', description: 'Include actions in every sub-customer.' },
       reverse_order: { type: 'boolean', wire: 'reverseOrder', description: 'true = newest first.' },
       partner_id: id('actionInfo.PartnerId', 'Only actions performed in this customer', false),
