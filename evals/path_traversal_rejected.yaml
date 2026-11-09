@@ -1,0 +1,16 @@
+name: a traversal-shaped ID is rejected before any upstream call
+server:
+  command: node
+  args: [dist/index.js]
+  env:
+    COVE_PARTNER: Eval Partner
+    COVE_USERNAME: eval-user
+    COVE_API_TOKEN: cove-eval-token-not-real-0000
+assert:
+  tool: cove_device_get
+  args:
+    device_id: "../1"
+  expect:
+    is_error: true
+    contains: ["device_id"]
+timeout: 30s
