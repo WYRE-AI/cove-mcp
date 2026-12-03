@@ -10,13 +10,19 @@
  * - the method name must be on the client's read-only allow-list.
  */
 import type { Tool, ToolAnnotations } from '@modelcontextprotocol/sdk/types.js';
-import { callCove, READ_METHODS } from '../client.js';
-import { ArgumentError } from '../types.js';
+import { boundPartnerId, callCove, READ_METHODS } from '../client.js';
+import { ArgumentError, type CoveCredentials } from '../types.js';
 import type { ToolArgs, ToolDef } from './types.js';
 
 export const READ_ONLY: ToolAnnotations = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true };
 
-type Common = { description: string; wire: string; required?: boolean };
+type Common = {
+  description: string;
+  wire: string;
+  required?: boolean;
+  /** Customer (partner) ID parameters only: when omitted, the API user's own customer (its bound PartnerId) is sent. */
+  defaultsToBoundPartner?: boolean;
+};
 
 export type Param =
   | (Common & { type: 'id' })
@@ -165,6 +171,16 @@ export function buildParams(spec: Method, args: ToolArgs): Record<string, unknow
   return out;
 }
 
+/** Fills every omitted customer-ID parameter that defaults to the API user's own customer. Looks the ID up at most once. */
+async function withBoundPartnerDefaults(params: Record<string, Param>, args: ToolArgs, creds: CoveCredentials): Promise<ToolArgs> {
+  const missing = Object.entries(params).filter(([key, p]) => p.defaultsToBoundPartner && (args[key] === undefined || args[key] === null));
+  if (missing.length === 0) return args;
+  const bound = await boundPartnerId(creds);
+  const filled: ToolArgs = { ...args };
+  for (const [key, p] of missing) filled[key] = p.type === 'id_array' ? [bound] : bound;
+  return filled;
+}
+
 export function methodTool(spec: Method): ToolDef {
   if (!READ_METHODS.has(spec.method)) throw new Error(`${spec.name}: Cove method ${spec.method} is not on the read-only allow-list.`);
   const params = spec.params ?? {};
@@ -184,6 +200,6 @@ export function methodTool(spec: Method): ToolDef {
   return {
     tier: 'read',
     tool,
-    handler: (args: ToolArgs, creds) => callCove(creds, spec.method, buildParams(spec, args)),
+    handler: async (args: ToolArgs, creds) => callCove(creds, spec.method, buildParams(spec, await withBoundPartnerDefaults(params, args, creds))),
   };
 }

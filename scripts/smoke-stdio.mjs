@@ -19,6 +19,7 @@ const EXPECTED = [
   'cove_device_statistics_list',
   'cove_devices_list',
   'cove_locations_list',
+  'cove_m365_protected_users_list',
   'cove_partner_ancestors_list',
   'cove_partner_children_list',
   'cove_partner_get',

@@ -382,7 +382,7 @@ describe('credential source', () => {
 });
 
 describe('end to end over MCP (mocked upstream)', () => {
-  it('tools/list returns 29 read-only tools and tools/call round-trips a statistics read', async () => {
+  it('tools/list returns 30 read-only tools and tools/call round-trips a statistics read', async () => {
     const { calls } = mockCove([
       loginRoute(),
       (call) =>
@@ -402,7 +402,7 @@ describe('end to end over MCP (mocked upstream)', () => {
     await client.connect(clientSide);
     try {
       const { tools } = await client.listTools();
-      expect(tools).toHaveLength(29);
+      expect(tools).toHaveLength(30);
       expect(tools.every((t) => t.annotations?.readOnlyHint === true && t.annotations?.destructiveHint === false)).toBe(true);
 
       const result = (await client.callTool({

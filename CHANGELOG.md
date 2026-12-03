@@ -8,6 +8,12 @@ Released versions are appended by semantic-release from Conventional Commits.
 
 ## [Unreleased]
 
+### Changed
+
+- An omitted customer ID (`partner_id`, `parent_partner_id`, `partner_ids`) now defaults to the API user's own customer (the `PartnerId` from Login, with `GetAuthContextFromVisa` as the fallback) instead of being required, so a model no longer guesses one.
+- The error 13501 hint now says the role may not permit the method **or** the customer ID or name is wrong or outside the API user's scope.
+- `cove_users_list` is described as listing Cove console users, not Microsoft 365 users; `cove_device_statistics_list` says its M365 columns are counts.
+
 ### Added
 
 - Read-only MCP server for N-able Cove Data Protection (WYREAI-511): stdio and stateless streamable HTTP (Conduit gateway) transports.
@@ -17,6 +23,7 @@ Released versions are appended by semantic-release from Conventional Commits.
 - `external_code_pattern` (`partnerFilter.ExternalCodePattern`) on `cove_partner_children_list` and `cove_partner_tree_get`, and an optional `partner_id` on `cove_user_roles_list`.
 - Errors keep the Cove error number, JSON-RPC code, message, and `request_id`, with hints for 2100 (bad partner/username/token), 13501 (role does not permit the method), and 1701.
 - README and `server.json` name the role each tool needs: Supporter for everything except the audit log, which needs Administrator.
+- `cove_m365_protected_users_list`: the named Microsoft 365 users behind the license counts. Reads `GET https://api.backup.management/c2c/statistics/devices/id/{deviceId}` (integer ID only, visa as a Bearer header, no redirects, bounded body) for one device, or finds a customer's M365 devices first with `EnumerateAccountStatistics` and filter `I59==2`. Read-only; any `token` key is dropped from the output. Not a JSON-RPC method, so the 29-method allow-list is unchanged.
 
 ### Fixed
 

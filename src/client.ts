@@ -1,9 +1,13 @@
 /**
- * The only path to the Cove JSON-RPC API. The endpoint is a compile-time
- * constant (never tenant-supplied), so there is no base-URL, host-allowlist,
- * or DNS-pinning layer; what remains is the request contract:
+ * The only path to the Cove API. The endpoints are compile-time constants
+ * (never tenant-supplied), so there is no base-URL, host-allowlist, or
+ * DNS-pinning layer; what remains is the request contract:
  * - POST to exactly https://api.backup.management/jsonapi, fixed headers,
  *   redirect: "manual" and every 3xx is an error;
+ * - the one other request is a GET of exactly
+ *   https://api.backup.management/c2c/statistics/devices/id/{integer} (the
+ *   Microsoft 365 protected-users list), the visa as a Bearer header, same
+ *   redirect and size rules (see callC2cDeviceStatistics);
  * - only allow-listed, side-effect-free method names can be sent;
  * - credentials travel only in the Login body; later calls carry the visa
  *   (session token) in the body, never in a header;
@@ -124,6 +128,8 @@ interface Session {
   visa?: string;
   issuedAt: number;
   login?: Promise<string>;
+  /** The customer (partner) the API user is bound to, from the Login result. */
+  partnerId?: number;
 }
 
 const sessions = new Map<string, Session>();
@@ -168,8 +174,9 @@ function currentVisa(session: Session, c: CoveCredentials): Promise<string> {
   if (session.visa && Date.now() - session.issuedAt < VISA_TTL_MS) return Promise.resolve(session.visa);
   session.login ??= callerSignal
     .exit(() => login(c))
-    .then((visa) => {
+    .then(({ visa, partnerId }) => {
       roll(session, visa);
+      if (partnerId !== undefined) session.partnerId = partnerId;
       return visa;
     })
     .finally(() => {
@@ -186,7 +193,7 @@ interface Envelope {
   visa?: unknown;
 }
 
-async function login(c: CoveCredentials): Promise<string> {
+async function login(c: CoveCredentials): Promise<{ visa: string; partnerId?: number }> {
   const id = newRequestId();
   const secrets = [c.apiToken];
   const env = await post({ jsonrpc: '2.0', method: 'Login', params: { partner: c.partner, username: c.username, password: c.apiToken }, id }, 'Login', id, secrets);
@@ -194,7 +201,17 @@ async function login(c: CoveCredentials): Promise<string> {
   if (typeof env.visa !== 'string' || env.visa.length === 0 || env.visa.length > MAX_VISA_LENGTH) {
     throw new CoveApiError(`Cove Login succeeded but returned no usable visa (request_id: ${id}).`, undefined, id);
   }
-  return env.visa;
+  return { visa: env.visa, partnerId: partnerIdOf(env.result) };
+}
+
+/** `PartnerId` from a Login or GetAuthContextFromVisa result (Cove nests it under result.result), if it is a usable ID. */
+function partnerIdOf(result: unknown): number | undefined {
+  const inner = result && typeof result === 'object' ? (result as { result?: unknown }).result : undefined;
+  for (const node of [inner, result]) {
+    const id = node && typeof node === 'object' ? (node as { PartnerId?: unknown }).PartnerId : undefined;
+    if (typeof id === 'number' && Number.isInteger(id) && id >= 1 && id <= 2_147_483_647) return id;
+  }
+  return undefined;
 }
 
 /**
@@ -226,6 +243,66 @@ export async function callCove(creds: CoveCredentials, method: string, params: R
   }
 }
 
+/**
+ * The customer (partner) ID the API user is bound to: the PartnerId from its
+ * Login result, falling back to GetAuthContextFromVisa. Tools use it when the
+ * model omits a partner ID, so a guessed ID is never the default.
+ */
+export async function boundPartnerId(creds: CoveCredentials): Promise<number> {
+  const c = validateCredentials(creds);
+  const session = sessionFor(c);
+  await currentVisa(session, c);
+  if (session.partnerId !== undefined) return session.partnerId;
+  const id = partnerIdOf(await callCove(c, 'GetAuthContextFromVisa'));
+  if (id === undefined) {
+    throw new ArgumentError('Could not determine the API user\'s own customer ID; pass the customer ID explicitly (cove_auth_context_get shows it).');
+  }
+  session.partnerId = id;
+  return id;
+}
+
+export const C2C_DEVICE_PATH = '/c2c/statistics/devices/id/';
+
+/** The one non-JSON-RPC URL this server may call, built from an integer only and re-checked so no future change can point it elsewhere. */
+export function c2cDeviceUrl(deviceId: number): URL {
+  if (!Number.isInteger(deviceId) || deviceId < 1 || deviceId > 2_147_483_647) {
+    throw new ArgumentError('Invalid device ID: must be a positive integer (1-2147483647).');
+  }
+  const path = `${C2C_DEVICE_PATH}${deviceId}`;
+  const url = new URL(path, COVE_ORIGIN);
+  if (url.origin !== COVE_ORIGIN || url.pathname !== path || url.search || url.hash || url.href !== `${COVE_ORIGIN}${path}`) {
+    throw new ArgumentError('Refusing to call a URL outside the Cove device statistics API.');
+  }
+  return url;
+}
+
+/**
+ * Microsoft 365 per-user statistics for one device (account): the protected
+ * users behind the license counts. GET with the visa as a Bearer token, as in
+ * N-able's published M365 recipe. This is not a JSON-RPC method, so it is not
+ * on READ_METHODS; it is one fixed read-only URL shape. The response carries
+ * no new visa, so the session visa is not rolled. A 401 renews the visa once.
+ */
+export async function callC2cDeviceStatistics(creds: CoveCredentials, deviceId: number): Promise<unknown> {
+  const url = c2cDeviceUrl(deviceId);
+  const c = validateCredentials(creds);
+  const session = sessionFor(c);
+
+  const invoke = async (visa: string) => {
+    const id = newRequestId();
+    const headers = { accept: 'application/json', 'user-agent': `cove-mcp/${VERSION}`, authorization: `Bearer ${visa}` };
+    return request(url, { method: 'GET', headers }, 'C2CDeviceStatistics', id, [visa]);
+  };
+
+  try {
+    return await invoke(await currentVisa(session, c));
+  } catch (err) {
+    if (!(err instanceof CoveApiError) || err.status !== 401) throw err;
+    session.visa = undefined;
+    return invoke(await currentVisa(session, c));
+  }
+}
+
 function newRequestId(): string {
   return `cove-mcp-${randomUUID()}`;
 }
@@ -252,10 +329,14 @@ async function post(body: Record<string, unknown>, method: string, requestId: st
     accept: 'application/json',
     'user-agent': `cove-mcp/${VERSION}`,
   };
+  return request(endpointUrl(), { method: 'POST', headers, body: JSON.stringify(body) }, method, requestId, secrets);
+}
 
+/** One bounded, never-redirected request; the body must be a JSON object. */
+async function request(url: URL, init: { method: 'GET' | 'POST'; headers: Record<string, string>; body?: string }, method: string, requestId: string, secrets: Secrets): Promise<Envelope> {
   let res: Response;
   try {
-    res = await fetch(endpointUrl(), { method: 'POST', headers, body: JSON.stringify(body), redirect: 'manual', signal: requestSignal() });
+    res = await fetch(url, { ...init, redirect: 'manual', signal: requestSignal() });
   } catch (err) {
     const aborted = err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError');
     throw new CoveApiError(
@@ -301,7 +382,7 @@ function rpcError(error: NonNullable<Envelope['error']>, method: string, request
       : data === VISA_INVALID
         ? ': the session (visa) was rejected even after logging in again'
         : data === SECURITY_REFUSED
-          ? ": operation refused for security reasons; the API user's role may not permit this method"
+          ? ": operation refused for security reasons; the API user's role may not permit this method, or the customer (partner) ID or name is wrong or outside this API user's scope. Leave the ID out to use the API user's own customer, or take IDs from cove_auth_context_get and cove_partners_list; a customer name must match the console exactly"
           : '';
   const parts = [
     `Cove API error${data !== undefined ? ` ${data}` : ''}${code !== undefined ? ` (JSON-RPC ${code})` : ''} on ${method}${hint}.`,

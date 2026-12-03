@@ -249,7 +249,7 @@ describe('HTTP transport', () => {
     const headers = { ...gatewayHeaders, 'x-gateway-s2s': mint(FAKE_S2S_SECRET) };
 
     const list = (await (await post(port, listTools, headers)).json()) as RpcResult;
-    expect(list.result.tools).toHaveLength(29);
+    expect(list.result.tools).toHaveLength(30);
 
     const call = (await (await post(port, callState, headers)).json()) as RpcResult;
     expect(call.result.isError).toBeFalsy();
@@ -304,11 +304,11 @@ describe('HTTP transport', () => {
       return ((await res.json()) as RpcResult).result.tools!.map((t) => t.name);
     }
 
-    it('absent header or "read" exposes all 29 read tools', async () => {
+    it('absent header or "read" exposes all 30 read tools', async () => {
       const port = await listen();
-      expect(await listWith(port, {})).toHaveLength(29);
-      expect(await listWith(port, { 'x-conduit-tool-tiers': 'read' })).toHaveLength(29);
-      expect(await listWith(port, { 'x-conduit-tool-tiers': 'READ, write, admin' })).toHaveLength(29);
+      expect(await listWith(port, {})).toHaveLength(30);
+      expect(await listWith(port, { 'x-conduit-tool-tiers': 'read' })).toHaveLength(30);
+      expect(await listWith(port, { 'x-conduit-tool-tiers': 'READ, write, admin' })).toHaveLength(30);
     });
 
     it('an empty or non-read header exposes zero tools and blocks calls', async () => {
