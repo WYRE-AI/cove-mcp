@@ -67,20 +67,39 @@ describe('one device (device_id)', () => {
   });
 
   it('never returns an account token, at any depth, whatever its casing', async () => {
-    const leaky = [{ ...USERS[0], AccountToken: 'not-a-real-secret-aaaa', nested: { token: 'not-a-real-secret-bbbb', keep: 'ok' } }];
+    const leaky = [{ ...USERS[0], AccountToken: 'not-a-real-secret-aaaa', datasources: { Token: 'not-a-real-secret-bbbb', keep: 'ok', deep: [{ accountToken: 'not-a-real-secret-eeee', status: 'ok2' }] } }];
     mockCove([loginRoute(), c2c(() => jsonResponse({ deviceStatistics: leaky, accountToken: 'not-a-real-secret-cccc' }))]);
     const text = textOf(await getDefaultToolset().dispatch(TOOL, { device_id: 5 }));
     expect(text).not.toMatch(/not-a-real-secret/);
     expect(text).not.toMatch(/token/i);
     expect(text).toContain('"keep":"ok"');
+    expect(text).toContain('"status":"ok2"');
     expect(text).toContain('ada@client.example');
   });
 
-  it('keeps other response fields, minus tokens, under other_fields', async () => {
-    mockCove([loginRoute(), c2c(() => jsonResponse({ deviceStatistics: [], summary: { total: 0 }, Token: 'not-a-real-secret-dddd' }))]);
+  it('returns only the documented per-user fields; any other field is listed by name, never by value', async () => {
+    const rows = [{ ...USERS[0], LicenseKey: 'not-a-real-value-1', Notes: { x: 'not-a-real-value-2' } }];
+    mockCove([loginRoute(), c2c(() => jsonResponse({ deviceStatistics: rows, summary: { total: 1 }, Token: 'not-a-real-secret-dddd' }))]);
+    const text = textOf(await getDefaultToolset().dispatch(TOOL, { device_id: 5 }));
+    expect(text).not.toMatch(/not-a-real/);
+    const out = parse(text);
+    expect(out.unprojected_fields).toEqual(['LicenseKey', 'Notes', 'summary']);
+    expect(Object.keys(out.result[0]).sort()).toEqual(['Billable', 'DisplayName', 'EmailAddress', 'UserId', 'datasources', 'shared']);
+  });
+
+  it('matches field names and the deviceStatistics key case-insensitively and keeps Cove\'s spelling', async () => {
+    const camel = [{ displayName: 'Grace Hopper', emailAddress: 'grace@client.example', billable: 'Billable', userId: 'u-9', shared: ['FALSE'], datasources: { status: ['protected'] } }];
+    mockCove([loginRoute(), c2c(() => jsonResponse({ DeviceStatistics: camel }))]);
     const out = parse(textOf(await getDefaultToolset().dispatch(TOOL, { device_id: 5 })));
-    expect(out.other_fields).toEqual({ summary: { total: 0 } });
-    expect(out.result).toEqual([]);
+    expect(out.user_count).toBe(1);
+    expect(out.unprojected_fields).toBeUndefined();
+    expect(out.result[0]).toMatchObject({ displayName: 'Grace Hopper', emailAddress: 'grace@client.example', userId: 'u-9' });
+  });
+
+  it('a response without a device list yields no users and names what it did carry', async () => {
+    mockCove([loginRoute(), c2c(() => jsonResponse({ somethingNew: [1, 2] }))]);
+    const out = parse(textOf(await getDefaultToolset().dispatch(TOOL, { device_id: 5 })));
+    expect(out).toMatchObject({ user_count: 0, result: [], unprojected_fields: ['somethingNew'] });
   });
 
   it.each(['../1', '1/../2', '0', '-3', '1.5', 'abc', '99999999999', '72896?x=1'])('refuses device_id %j before any request', async (device_id) => {
@@ -184,6 +203,26 @@ describe("a customer's M365 devices (partner_id, or the API user's own)", () => 
     const out = parse(textOf(await getDefaultToolset().dispatch(TOOL, { records_count: 9999 })));
     expect(calls.find((c) => c.body.method === 'EnumerateAccountStatistics')!.body.params).toMatchObject({ query: { RecordsCount: 25 } });
     expect(out.next_start_record_number).toBe(25);
+  });
+
+  it('reads at most records_count devices and each device once, even if Cove over-returns or repeats rows', async () => {
+    const rows = [{ id: 1 }, { id: 1 }, { id: 2 }, { id: 3 }, { id: 4 }];
+    const { calls } = mockCove([loginRoute(), statsRoute(rows), c2c(() => jsonResponse({ deviceStatistics: [] }))]);
+    const out = parse(textOf(await getDefaultToolset().dispatch(TOOL, { records_count: 3 })));
+    expect(calls.filter((c) => c.httpMethod === 'GET').map((c) => c.url.href).sort()).toEqual([C2C(1), C2C(2)]);
+    expect(out.devices_returned).toBe(2);
+    expect(out.next_start_record_number).toBe(3);
+  });
+
+  it('offers the next page whenever Cove returned a full page, even if some rows were unusable', async () => {
+    mockCove([
+      loginRoute(),
+      (call) => (call.body.method === 'EnumerateAccountStatistics' ? rpcResult(call, [{ AccountId: 0 }, { AccountId: 51 }]) : undefined),
+      c2c(() => jsonResponse({ deviceStatistics: [] })),
+    ]);
+    const out = parse(textOf(await getDefaultToolset().dispatch(TOOL, { records_count: 2 })));
+    expect(out.devices_returned).toBe(1);
+    expect(out.next_start_record_number).toBe(2);
   });
 
   it('reports a failing device in place and still returns the others', async () => {

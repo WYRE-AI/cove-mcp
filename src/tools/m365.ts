@@ -10,8 +10,8 @@
  *   with the account-type filter I59==2 to find the M365 devices under a
  *   customer first.
  * The management_api and every Modify/Remove call that recipe also makes are
- * deliberately not used. Any key containing "token" is dropped from the
- * output (the device's account token is a credential), and the whole output
+ * deliberately not used. Only documented per-user fields are returned (see
+ * USER_FIELDS), any key containing "token" is dropped, and the whole output
  * goes through renderSafe like every other tool.
  */
 import { callCove, callC2cDeviceStatistics, boundPartnerId } from '../client.js';
@@ -32,6 +32,16 @@ const DESCRIPTION =
   'Give device_id (an M365 device from cove_device_statistics_list with filter "I59==2", or the account ID in the Cove console URL) for one tenant, or partner_id (default: the API user\'s own customer) to find that customer\'s M365 devices first and list each one\'s users. ' +
   'Read-only; account tokens are never returned. Large tenants are cut to fit the response limit (use device_id and fewer devices).';
 
+/**
+ * Per-user fields this tool returns. The C2C endpoint is non-public and
+ * N-able's recipe reads it from PowerShell, which ignores key case, so keys
+ * are matched case-insensitively and returned as Cove spelled them. Anything
+ * else a row carries is not forwarded: its NAME is listed under
+ * `unprojected_fields` (values never), so contract drift is visible without
+ * a new field ever reaching the caller unreviewed.
+ */
+const USER_FIELDS = new Set(['displayname', 'emailaddress', 'billable', 'shared', 'datasources', 'userid']);
+
 function dropTokenKeys(value: unknown, depth = 0): unknown {
   if (depth > 32) return null;
   if (Array.isArray(value)) return value.map((v) => dropTokenKeys(v, depth + 1));
@@ -46,13 +56,27 @@ function dropTokenKeys(value: unknown, depth = 0): unknown {
   return value;
 }
 
-/** The users of one device: `deviceStatistics` from the C2C response, plus anything else the response carried. */
-async function usersOf(creds: CoveCredentials, deviceId: number): Promise<{ users: unknown[]; other?: Record<string, unknown> }> {
+function projectUser(row: unknown, dropped: Set<string>): unknown {
+  if (!row || typeof row !== 'object' || Array.isArray(row)) return row;
+  const out: Record<string, unknown> = {};
+  for (const [key, v] of Object.entries(row as Record<string, unknown>)) {
+    if (USER_FIELDS.has(key.toLowerCase())) out[key] = dropTokenKeys(v);
+    else dropped.add(key);
+  }
+  return out;
+}
+
+/** The users of one device: the `deviceStatistics` rows from the C2C response, projected onto USER_FIELDS. */
+async function usersOf(creds: CoveCredentials, deviceId: number): Promise<{ users: unknown[]; unprojected: string[] }> {
   const body = (await callC2cDeviceStatistics(creds, deviceId)) as Record<string, unknown>;
-  const { deviceStatistics, ...rest } = body;
-  const users = Array.isArray(deviceStatistics) ? (dropTokenKeys(deviceStatistics) as unknown[]) : [];
-  const other = Object.keys(rest).length > 0 ? (dropTokenKeys(rest) as Record<string, unknown>) : undefined;
-  return { users, other };
+  const dropped = new Set<string>();
+  let rows: unknown[] = [];
+  for (const [key, v] of Object.entries(body)) {
+    if (key.toLowerCase() === 'devicestatistics' && Array.isArray(v)) rows = v;
+    else dropped.add(key);
+  }
+  const users = rows.map((r) => projectUser(r, dropped));
+  return { users, unprojected: [...dropped].filter((k) => !/token/i.test(k)).sort() };
 }
 
 /** Flattens EnumerateAccountStatistics' Settings array ([{ "TM": "5" }, ...]) into one object. */
@@ -95,8 +119,8 @@ async function handler(args: ToolArgs, creds: CoveCredentials): Promise<unknown>
 
   if (hasDevice) {
     const deviceId = idValue(args.device_id, 'device_id');
-    const { users, other } = await usersOf(creds, deviceId);
-    return { device_id: deviceId, user_count: users.length, ...(other ? { other_fields: other } : {}), result: users };
+    const { users, unprojected } = await usersOf(creds, deviceId);
+    return { device_id: deviceId, user_count: users.length, ...(unprojected.length ? { unprojected_fields: unprojected } : {}), result: users };
   }
 
   const partnerId = hasPartner ? idValue(args.partner_id, 'partner_id') : await boundPartnerId(creds);
@@ -106,17 +130,20 @@ async function handler(args: ToolArgs, creds: CoveCredentials): Promise<unknown>
   const stats = (await callCove(creds, 'EnumerateAccountStatistics', {
     query: { PartnerId: partnerId, Filter: M365_FILTER, SelectionMode: 'Merged', StartRecordNumber: start, RecordsCount: count, Columns: [...DEVICE_COLUMNS] },
   })) as { result?: unknown } | null;
-  const rows = Array.isArray(stats?.result) ? (stats.result as unknown[]) : [];
+  // Cove should return at most `count` rows; if it over-returns, only the first `count` are read, so the per-call bound holds.
+  const rows = (Array.isArray(stats?.result) ? (stats.result as unknown[]) : []).slice(0, count);
 
+  const seen = new Set<number>();
   const devices = rows
     .filter((r): r is Record<string, unknown> => !!r && typeof r === 'object' && !Array.isArray(r))
     .map((r) => ({ accountId: Number(r.AccountId), partnerId: r.PartnerId, counts: settingsOf(r) }))
-    .filter((d) => Number.isInteger(d.accountId) && d.accountId >= 1 && d.accountId <= 2_147_483_647);
+    .filter((d) => Number.isInteger(d.accountId) && d.accountId >= 1 && d.accountId <= 2_147_483_647)
+    .filter((d) => !seen.has(d.accountId) && seen.add(d.accountId));
 
   const result = await mapBounded(devices, CONCURRENCY, async (d) => {
     try {
-      const { users, other } = await usersOf(creds, d.accountId);
-      return { device_id: d.accountId, partner_id: d.partnerId, counts: d.counts, user_count: users.length, ...(other ? { other_fields: other } : {}), users };
+      const { users, unprojected } = await usersOf(creds, d.accountId);
+      return { device_id: d.accountId, partner_id: d.partnerId, counts: d.counts, user_count: users.length, ...(unprojected.length ? { unprojected_fields: unprojected } : {}), users };
     } catch (err) {
       if (!(err instanceof CoveApiError)) throw err;
       return { device_id: d.accountId, partner_id: d.partnerId, counts: d.counts, error: err.message };

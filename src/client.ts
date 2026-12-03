@@ -288,7 +288,9 @@ export async function callC2cDeviceStatistics(creds: CoveCredentials, deviceId: 
   const c = validateCredentials(creds);
   const session = sessionFor(c);
 
+  let used: string | undefined;
   const invoke = async (visa: string) => {
+    used = visa;
     const id = newRequestId();
     const headers = { accept: 'application/json', 'user-agent': `cove-mcp/${VERSION}`, authorization: `Bearer ${visa}` };
     return request(url, { method: 'GET', headers }, 'C2CDeviceStatistics', id, [visa]);
@@ -298,7 +300,8 @@ export async function callC2cDeviceStatistics(creds: CoveCredentials, deviceId: 
     return await invoke(await currentVisa(session, c));
   } catch (err) {
     if (!(err instanceof CoveApiError) || err.status !== 401) throw err;
-    session.visa = undefined;
+    // Only discard the visa that was actually rejected: a delayed 401 for an older visa must not clear a newer one another call just rolled in.
+    if (session.visa === used) session.visa = undefined;
     return invoke(await currentVisa(session, c));
   }
 }

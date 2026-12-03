@@ -23,7 +23,7 @@ Released versions are appended by semantic-release from Conventional Commits.
 - `external_code_pattern` (`partnerFilter.ExternalCodePattern`) on `cove_partner_children_list` and `cove_partner_tree_get`, and an optional `partner_id` on `cove_user_roles_list`.
 - Errors keep the Cove error number, JSON-RPC code, message, and `request_id`, with hints for 2100 (bad partner/username/token), 13501 (role does not permit the method), and 1701.
 - README and `server.json` name the role each tool needs: Supporter for everything except the audit log, which needs Administrator.
-- `cove_m365_protected_users_list`: the named Microsoft 365 users behind the license counts. Reads `GET https://api.backup.management/c2c/statistics/devices/id/{deviceId}` (integer ID only, visa as a Bearer header, no redirects, bounded body) for one device, or finds a customer's M365 devices first with `EnumerateAccountStatistics` and filter `I59==2`. Read-only; any `token` key is dropped from the output. Not a JSON-RPC method, so the 29-method allow-list is unchanged.
+- `cove_m365_protected_users_list`: the named Microsoft 365 users behind the license counts. Reads `GET https://api.backup.management/c2c/statistics/devices/id/{deviceId}` (integer ID only, visa as a Bearer header, no redirects, bounded body) for one device, or finds a customer's M365 devices first with `EnumerateAccountStatistics` and filter `I59==2`. Read-only; returns only the documented per-user fields (other field names are listed under `unprojected_fields`, values never), and drops any `token` key. Not a JSON-RPC method, so the 29-method allow-list is unchanged.
 
 ### Fixed
 
