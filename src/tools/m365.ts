@@ -129,7 +129,7 @@ async function handler(args: ToolArgs, creds: CoveCredentials): Promise<unknown>
     records_count: count,
     devices_returned: result.length,
     ...(result.length === 0 ? { note: 'No Microsoft 365 devices (account type I59==2) found directly under this customer. Try a child customer ID from cove_partners_list.' } : {}),
-    ...(result.length === count ? { next_start_record_number: start + count } : {}),
+    ...(rows.length === count ? { next_start_record_number: start + count } : {}),
     result,
   };
 }
