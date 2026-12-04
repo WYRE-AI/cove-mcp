@@ -1,20 +1,29 @@
 /**
- * The 29 Cove JSON-RPC read methods this server exposes, one tool each, all
- * read tier. Method and parameter names are case-sensitive and follow the
+ * The 29 Cove JSON-RPC read methods this server exposes, one tool each, plus
+ * the M365 protected-users tool (src/tools/m365.ts), all read tier. Method and parameter names are case-sensitive and follow the
  * official schema (Schema_23.3.json) and the developer.n-able.com guides;
  * review changes against them line by line. Login is not a tool: the client
  * calls it to obtain the visa.
  */
 import { ArgumentError } from '../types.js';
 import { methodTool, type Method, type Param } from './endpoint.js';
+import { m365ProtectedUsersTool } from './m365.js';
 import type { ToolArgs, ToolDef } from './types.js';
 
 // ---- shared parameters ----------------------------------------------------
 
 const id = (wire: string, what: string, required = true): Param => ({ type: 'id', wire, required, description: `${what} (integer ID).` });
 
-const partnerId = (wire = 'partnerId'): Param =>
-  id(wire, 'Customer (partner) ID. Use cove_auth_context_get for the ID your API user is bound to, or cove_partners_list for child customers');
+const OWN_CUSTOMER =
+  "Optional: when omitted, the API user's own customer is used (the PartnerId from cove_auth_context_get). Pass a child customer's ID from cove_partners_list to look below it; do not guess IDs or names";
+
+const partnerId = (wire = 'partnerId'): Param => ({
+  type: 'id',
+  wire,
+  required: false,
+  defaultsToBoundPartner: true,
+  description: `Customer (partner) ID (integer). ${OWN_CUSTOMER}.`,
+});
 
 /** PartnerFields values documented on the EnumeratePartners guide. */
 const PARTNER_FIELDS = [0, 1, 3, 4, 5, 8, 9, 10, 18, 20] as const;
@@ -123,7 +132,7 @@ const METHODS: Method[] = [
     name: 'cove_device_statistics_list',
     method: 'EnumerateAccountStatistics',
     description:
-      'Core backup-health query (EnumerateAccountStatistics): list devices under a customer with the requested column codes, e.g. I1 device name, I18 computer name, I14 used storage (bytes), I78 active data sources, D09F00 last session status, D09F09 last successful session time (Unix seconds). Use for failed and stale backup reports. Pages with start_record_number/records_count; this server never pages automatically. Column I3 (device password) is refused. Use cove_columns_list for the available codes.',
+      'Core backup-health query (EnumerateAccountStatistics): list devices under a customer with the requested column codes, e.g. I1 device name, I18 computer name, I14 used storage (bytes), I78 active data sources, D09F00 last session status, D09F09 last successful session time (Unix seconds). Use for failed and stale backup reports. For Microsoft 365 tenants (filter I59==2) the columns TM, GM, JM, D5F20 are license/protected-user COUNTS only; the named users come from cove_m365_protected_users_list. Pages with start_record_number/records_count; this server never pages automatically. Column I3 (device password) is refused. Use cove_columns_list for the available codes.',
     params: {
       partner_id: partnerId('query.PartnerId'),
       columns: {
@@ -201,7 +210,13 @@ const METHODS: Method[] = [
     method: 'EnumeratePartners',
     description: 'List the customers under a parent customer (EnumeratePartners), one level or the whole tree.',
     params: {
-      parent_partner_id: id('parentPartnerId', 'Parent customer ID'),
+      parent_partner_id: {
+        type: 'id',
+        wire: 'parentPartnerId',
+        required: false,
+        defaultsToBoundPartner: true,
+        description: `Parent customer ID (integer). ${OWN_CUSTOMER}.`,
+      },
       fetch_recursively: { type: 'boolean', wire: 'fetchRecursively', description: 'true = every descendant; false = direct children only.' },
       fields: fields(),
     },
@@ -314,8 +329,17 @@ const METHODS: Method[] = [
   {
     name: 'cove_users_list',
     method: 'EnumerateUsers',
-    description: 'List console users of the given customers, for access reviews (EnumerateUsers). Password fields are always redacted.',
-    params: { partner_ids: { type: 'id_array', wire: 'partnerIds', required: true, description: 'Customer IDs, 1-100.' } },
+    description:
+      'List the Cove management-console users (logins for the Cove web console and API users) of the given customers, for access reviews (EnumerateUsers). These are NOT Microsoft 365 or backed-up mailbox users: for the people behind M365 license counts use cove_m365_protected_users_list. Password fields are always redacted.',
+    params: {
+      partner_ids: {
+        type: 'id_array',
+        wire: 'partnerIds',
+        required: false,
+        defaultsToBoundPartner: true,
+        description: `Customer IDs, 1-100. ${OWN_CUSTOMER}.`,
+      },
+    },
   },
   {
     name: 'cove_user_roles_list',
@@ -380,4 +404,4 @@ function build(spec: Method): ToolDef {
   };
 }
 
-export const CATALOG_TOOLS: readonly ToolDef[] = METHODS.map(build);
+export const CATALOG_TOOLS: readonly ToolDef[] = [...METHODS.map(build), m365ProtectedUsersTool];

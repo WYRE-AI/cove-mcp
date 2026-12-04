@@ -108,8 +108,8 @@ const CASES: Array<[string, Record<string, unknown>, string, Record<string, unkn
 ];
 
 describe('every tool sends the documented method and params', () => {
-  it('covers all 29 tools', () => {
-    expect(new Set(CASES.map((c) => c[0]))).toEqual(new Set(getDefaultToolset().tools.map((t) => t.name)));
+  it('covers all 29 JSON-RPC tools (cove_m365_protected_users_list has its own tests in m365.test.ts)', () => {
+    expect(new Set(CASES.map((c) => c[0]))).toEqual(new Set(getDefaultToolset().tools.map((t) => t.name).filter((n) => n !== 'cove_m365_protected_users_list')));
   });
 
   it.each(CASES)('%s', async (tool, args, method, params) => {
@@ -171,7 +171,7 @@ describe('argument validation (no upstream call on failure)', () => {
   });
 
   it('requires required params', async () => {
-    await refused('cove_partner_get', {}, /"partner_id" is required/);
+    await refused('cove_storage_get', {}, /"storage_id" is required/);
     await refused('cove_audit_actions_list', { from: 0 }, /"to" is required/);
   });
 

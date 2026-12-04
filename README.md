@@ -2,7 +2,7 @@
 
 A read-only [Model Context Protocol](https://modelcontextprotocol.io) server for [N-able Cove Data Protection](https://developer.n-able.com/n-able-cove/docs/getting-started). It gives an MSP the backup-health and inventory view of their Cove fleet: which devices failed or went stale, how much storage each customer uses, how the customer tree looks, who has console access, and what happened (audit log).
 
-Every tool calls one side-effect-free method of the Cove JSON-RPC API at the fixed endpoint `https://api.backup.management/jsonapi`. Nothing here can create, change, or delete anything in Cove.
+Every tool calls one side-effect-free method of the Cove JSON-RPC API at the fixed endpoint `https://api.backup.management/jsonapi`; the one exception is `cove_m365_protected_users_list`, which also reads one fixed URL shape on the same host (see below). Nothing here can create, change, or delete anything in Cove.
 
 ## Tools
 
@@ -37,6 +37,11 @@ Every tool calls one side-effect-free method of the Cove JSON-RPC API at the fix
 | 27 | `cove_columns_list` | `EnumerateColumns` |
 | 28 | `cove_custom_columns_list` | `EnumerateCustomColumns` |
 | 29 | `cove_products_list` | `EnumerateProducts` |
+| 30 | `cove_m365_protected_users_list` | `GET /c2c/statistics/devices/id/{deviceId}` (the named Microsoft 365 users behind the license counts), optionally after `EnumerateAccountStatistics` with filter `I59==2` to find the customer's M365 devices |
+
+**Microsoft 365 users.** `cove_device_statistics_list` only returns *counts* for an M365 tenant (`TM` billable users, `GM` Exchange, `JM` OneDrive, `D5F20` SharePoint). `cove_m365_protected_users_list` returns the named users (DisplayName, EmailAddress, Billable, Shared, Mailbox/OneDrive/SharePoint status) for one M365 device (`device_id`), or for a customer's M365 devices (`partner_id`, default the API user's own customer; `start_record_number`/`records_count`, at most 25 devices per call, users read four devices at a time). It reads the same per-user table the Cove console shows under the device's Protected Users tab, as N-able's published M365 recipe does; N-able labels that recipe's calls non-public, so the response shape can change. Only those per-user fields are returned (matched case-insensitively); other fields the endpoint sends are named under `unprojected_fields`, never forwarded, and any key containing `token` is dropped. It needs no more than the Supporter role that the other device tools need (not yet confirmed against a live Supporter API user). `cove_users_list` is different: it lists Cove console logins, not M365 users.
+
+**Customer IDs.** Every tool that takes a customer ID (`partner_id`, `parent_partner_id`, `partner_ids`) uses the API user's own customer (the `PartnerId` from its Login result) when the ID is omitted. The exceptions are the audit filters (`cove_audit_actions_list` `partner_id`/`entity_partner_id`) and `cove_user_roles_list` `partner_id`: omitting them sends no customer ID at all, so an omitted audit `partner_id` does not restrict the query to the API user's own customer. Pass an ID only for a child customer taken from `cove_partners_list`; do not guess IDs or names.
 
 The whole catalog is one table in [`src/tools/catalog.ts`](src/tools/catalog.ts). The client sends only methods on the allow-list in [`src/client.ts`](src/client.ts); every one of them is marked `IsConstant` in the official schema (`Schema_23.3.json`). There is no generic "call any method" tool.
 
@@ -48,7 +53,7 @@ The whole catalog is one table in [`src/tools/catalog.ts`](src/tools/catalog.ts)
 
 **Parameters.** Tool arguments are snake_case and map to Cove's case-sensitive names (`partner_id` -> `partnerId`, `records_count` -> `query.RecordsCount`). IDs must be positive 32-bit integers; anything else (`"../1"`, `"1 OR 1"`) is refused before any request. Enums (`selection_mode`, partner `states`/`levels`/`sort_order`, partner `fields`, audit `entity`/`operation`/`result`) are checked against the schema. Timestamps are Unix seconds. Statistics column sizes (for example `I14`) are bytes; `cove_storage_statistics_list` returns megabytes (`TotalStorageInMb`, `UsedStorageInMb`, and so on).
 
-**Errors.** Cove answers errors with HTTP 200 and a JSON-RPC `error`. Tool errors keep the Cove error number, JSON-RPC code, message, and the `request_id` (the JSON-RPC `id` this server sent, which Cove echoes). Known errors get a hint: `2100` (bad partner, username, or token), `13501` (the API user's role does not permit the method), `1701` (visa rejected even after a fresh login).
+**Errors.** Cove answers errors with HTTP 200 and a JSON-RPC `error`. Tool errors keep the Cove error number, JSON-RPC code, message, and the `request_id` (the JSON-RPC `id` this server sent, which Cove echoes). Known errors get a hint: `2100` (bad partner, username, or token), `13501` (the API user's role may not permit the method, **or** the customer ID or name is wrong or outside the API user's scope: Cove answers both the same way), `1701` (visa rejected even after a fresh login).
 
 ## Authentication
 
@@ -74,7 +79,7 @@ The server exchanges the three values for a session token (a "visa") with the `L
 
 `COVE_PARTNER` must be the full customer name exactly as shown in the console customer list, often with the account email in parentheses. A wrong partner string fails the same way as a wrong token (error 2100).
 
-Every upstream request is a `POST` with `content-type: application/json`, `accept: application/json`, and `user-agent: cove-mcp/<version>`, and nothing else.
+Every JSON-RPC request is a `POST` to `/jsonapi` with `content-type: application/json`, `accept: application/json`, and `user-agent: cove-mcp/<version>`, and nothing else. The one other request is a `GET` of exactly `https://api.backup.management/c2c/statistics/devices/id/{integer}` (`cove_m365_protected_users_list`), with `accept`, `user-agent`, and `authorization: Bearer <visa>`, no body, and the same no-redirect and response-size rules.
 
 ## Tool tiers
 
@@ -150,7 +155,7 @@ npm run typecheck
 npm run smoke
 ```
 
-Tests mock `fetch`; nothing calls a Cove host. `npm run smoke` starts the built stdio server and checks the 29-tool read-only surface, token validation, and ID validation without any network call.
+Tests mock `fetch`; nothing calls a Cove host. `npm run smoke` starts the built stdio server and checks the 30-tool read-only surface, token validation, and ID validation without any network call.
 
 ## License
 

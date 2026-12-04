@@ -23,8 +23,8 @@ const FORBIDDEN = [
 ];
 
 describe('tool tiers', () => {
-  it('exposes exactly 29 tools, all read tier, all read-only annotated', () => {
-    expect(ALL_TOOL_DEFS).toHaveLength(29);
+  it('exposes exactly 30 tools, all read tier, all read-only annotated', () => {
+    expect(ALL_TOOL_DEFS).toHaveLength(30);
     for (const d of ALL_TOOL_DEFS) {
       expect(d.tier, d.tool.name).toBe('read');
       expect(d.tool.annotations, d.tool.name).toMatchObject({ readOnlyHint: true, destructiveHint: false });
@@ -34,7 +34,7 @@ describe('tool tiers', () => {
   it('names are unique and cove_-prefixed', () => {
     const names = ALL_TOOL_DEFS.map((d) => d.tool.name);
     expect(new Set(names).size).toBe(names.length);
-    for (const n of names) expect(n).toMatch(/^cove_[a-z_]+$/);
+    for (const n of names) expect(n).toMatch(/^cove_[a-z0-9_]+$/);
   });
 
   it('every input schema forbids extra properties', () => {
@@ -45,7 +45,7 @@ describe('tool tiers', () => {
     expect([...DEFAULT_TIERS]).toEqual(['read']);
     expect([...parseToolTiers(undefined)]).toEqual(['read']);
     expect([...parseToolTiers('  ')]).toEqual(['read']);
-    expect(buildToolset(parseToolTiers(undefined)).tools).toHaveLength(29);
+    expect(buildToolset(parseToolTiers(undefined)).tools).toHaveLength(30);
   });
 
   it('rejects unknown tier names loudly', () => {
