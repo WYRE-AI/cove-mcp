@@ -159,4 +159,4 @@ Tests mock `fetch`; nothing calls a Cove host. `npm run smoke` starts the built 
 
 ## License
 
-[MIT](LICENSE)
+[Apache-2.0](LICENSE)
