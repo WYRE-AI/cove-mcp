@@ -35,6 +35,8 @@ Released versions are appended by semantic-release from Conventional Commits.
 
 ### Security
 
+
+- Bump vite to 7.3.8 (via lockfile refresh) to fix CVE-2026-140097 / GHSA-p4f5-76q4-ffq7 in the dev server (WYREAI-2194).
 - Fixed upstream endpoint `https://api.backup.management/jsonapi`; no base-URL setting, header, or field exists, and the URL is re-checked before every request.
 - Method allow-list of 29 side-effect-free methods (all `IsConstant` in the official schema); writes, secret-returning methods, and device-password-input methods are refused. No generic method passthrough.
 - Redaction matches credential-like key names by pattern (`PasswordHash`, `AccessToken`, `SecurityCode`, `PrivateKey`, `TakeoverGuid`, and so on, not only `Password`/`Token`/`visa`), column `I3` under any zero padding and `QW`, and secrets inside JSON-encoded string fields. Column I3/QW (including `I03`) and the `ANY` pseudo-column are refused in columns, totals, filter, and order_by.
