@@ -13,6 +13,7 @@ Released versions are appended by semantic-release from Conventional Commits.
 - An omitted customer ID (`partner_id`, `parent_partner_id`, `partner_ids`) now defaults to the API user's own customer (the `PartnerId` from Login, with `GetAuthContextFromVisa` as the fallback) instead of being required, so a model no longer guesses one. Audit filters (`cove_audit_actions_list` `partner_id`/`entity_partner_id`) and `cove_user_roles_list` `partner_id` are not defaulted: omitting them sends no customer ID.
 - The error 13501 hint now says the role may not permit the method **or** the customer ID or name is wrong or outside the API user's scope.
 - `cove_users_list` is described as listing Cove console users, not Microsoft 365 users; `cove_device_statistics_list` says its M365 columns are counts.
+- Release images are now signed with cosign keyless signing (Sigstore, GitHub OIDC), by digest. The release workflow pin moves to `WYRE-AI/reusable-workflows@4c8ca03`, and the caller grants `actions: read` where it was missing. See "Verifying the image" in the README.
 
 ### Added
 
