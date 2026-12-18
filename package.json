@@ -39,7 +39,7 @@
     "model-context-protocol"
   ],
   "author": "WYRE Technology",
-  "license": "MIT",
+  "license": "Apache-2.0",
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2"
   },
